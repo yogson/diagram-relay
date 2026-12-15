@@ -38,6 +38,14 @@ A successful response lists the changes and includes a new revision for the next
 | `set_label` | `id`, `label` | |
 | `move_node` | `id`, `placement` | |
 | `remove` | `id` | `cascade` |
+| `add_sequence` | `id`, `participants`, `messages` | `title`, `placement` |
+| `add_page` | `id` | `name` |
+| `rename_page` | `id`, `name` | |
+| `remove_page` | `id` | |
+
+`page` in the request names the page for cell operations. It may be a page created by `add_page` earlier in the batch. A batch with only page operations can omit it.
+
+`add_sequence` lays out a UML sequence diagram inside a frame. Each participant has `id`, `label` and an optional node `kind`. Each message is `{"from", "to", "label", "reply"}`, `{"divider": "text"}` or `{"note": "text"}`. Arrows are attached to the lifelines, so they follow when a lifeline moves in the editor. Remove the frame with `"cascade": true` to remove the whole sequence.
 
 Node kinds are `client`, `service`, `database`, `cache`, and `queue`. New nodes go on a drawing layer. Use `{"x": 400, "y": 120}` for exact coordinates or `{"below": "worker"}` for the nearest free slot below an anchor. Other directions are `above`, `left`, and `right`. Existing nodes keep their positions. Explicit coordinates can overlap existing shapes. Edge routing uses draw.io's normal routing.
 
@@ -56,3 +64,9 @@ python3 relay.py replace examples/service.drawio --revision "$revision" < update
 ```
 
 The command checks the revision and writes the document atomically. It returns the resulting revision as JSON.
+
+To replace or add one page, pass that page's `<mxGraphModel>` and name the page. The other pages are kept.
+
+```sh
+python3 relay.py replace examples/service.drawio --revision "$revision" --page login --name "Login" < login.xml
+```

@@ -1,10 +1,12 @@
 import base64
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 import zlib
@@ -13,6 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_DIR = ROOT / "plugins/diagram-relay/skills/live-diagram/scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
 import edits
+
+
+def before_edges(snapshot):
+    return [{key: edge[key] for key in edge if key != "style"} for edge in snapshot["edges"]]
 
 
 class EditTests(unittest.TestCase):
@@ -145,6 +151,163 @@ class EditTests(unittest.TestCase):
             edits.replace_diagram(self.file, self.original, before["revision"])
         self.assertEqual(error.exception.code, "busy")
         self.assertEqual(self.file.read_bytes(), b"<mxfile><diagram")
+
+    def replace_page(self, revision, xml, *args, code=0):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "relay.py"), "replace", str(self.file),
+             "--revision", revision, *args],
+            input=xml, text=True, capture_output=True,
+        )
+        self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_page_operations_add_rename_and_remove_pages(self):
+        before = self.cli("inspect")
+        first = before["page"]
+        result = self.cli("apply", data={"revision": before["revision"], "page": "flows", "operations": [
+            {"op": "add_page", "id": "flows", "name": "Flows"},
+            {"op": "add_node", "id": "start", "label": "Start", "kind": "client"},
+        ]})
+        self.assertEqual([change["op"] for change in result["changes"]], ["add_page", "add_node"])
+        after = self.cli("inspect", "--page", "flows")
+        self.assertIn({"id": "flows", "name": "Flows"}, after["pages"])
+        self.assertEqual(after["nodes"], [{"id": "start", "label": "Start"}])
+
+        renamed = self.cli("apply", data={"revision": after["revision"], "operations": [
+            {"op": "rename_page", "id": "flows", "name": "Auth flows"},
+        ]})
+        self.assertNotIn("page", renamed)
+        removed = self.cli("apply", data={"revision": renamed["revision"], "operations": [
+            {"op": "remove_page", "id": "flows"},
+        ]})
+        pages = self.cli("inspect")["pages"]
+        self.assertEqual([page["id"] for page in pages], [page["id"] for page in before["pages"]])
+        self.assertEqual(self.cli("inspect", "--page", first)["nodes"], before["nodes"])
+
+        only = [{"op": "remove_page", "id": page["id"]} for page in pages]
+        error = self.cli("apply", data={"revision": removed["revision"], "operations": only}, code=2)
+        self.assertEqual(error["operation"], len(only) - 1)
+        self.assertEqual(self.cli("inspect")["revision"], removed["revision"])
+
+    def test_cell_operations_require_a_page(self):
+        before = self.cli("inspect")
+        error = self.cli("apply", data={"revision": before["revision"], "operations": [
+            {"op": "set_label", "id": "w2", "label": "Orders"}]}, code=2)
+        self.assertEqual(error["operation"], 0)
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_page_operations_wrap_a_bare_graph_model(self):
+        self.file.write_text('<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+                             '</root></mxGraphModel>', encoding="utf-8")
+        before = self.cli("inspect")
+        self.cli("apply", data={"revision": before["revision"], "operations": [
+            {"op": "add_page", "id": "second"}]})
+        after = self.cli("inspect", "--page", "second")
+        self.assertEqual(after["pages"], [{"id": "main", "name": "Page-1"}, {"id": "second", "name": "second"}])
+
+    def test_replace_page_adds_and_replaces_one_page(self):
+        before = self.cli("inspect")
+        page = ('<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+                '<mxCell id="n" value="Login" vertex="1" parent="1">'
+                '<mxGeometry x="10" y="10" width="80" height="40" as="geometry"/></mxCell>'
+                '</root></mxGraphModel>')
+        added = self.replace_page(before["revision"], page, "--page", "login", "--name", "Login")
+        self.assertEqual(added["page"], "login")
+        self.assertEqual(self.cli("inspect", "--page", "login")["nodes"], [{"id": "n", "label": "Login"}])
+        self.assertEqual(self.cli("inspect", "--page", before["page"])["nodes"], before["nodes"])
+
+        replaced = self.replace_page(added["revision"], page.replace("Login", "Sign in"), "--page", "login")
+        after = self.cli("inspect", "--page", "login")
+        self.assertEqual(after["revision"], replaced["revision"])
+        self.assertEqual(after["nodes"], [{"id": "n", "label": "Sign in"}])
+        self.assertIn({"id": "login", "name": "Login"}, after["pages"])
+
+        stale = self.replace_page(added["revision"], page, "--page", "login", code=2)
+        self.assertEqual(stale["error"], "conflict")
+        broken = self.replace_page(replaced["revision"], page.replace('parent="1">', 'parent="9">'),
+                                   "--page", "login", code=2)
+        self.assertEqual(broken["error"], "invalid_diagram")
+
+    def test_sequence_lays_out_lifelines_and_attached_messages(self):
+        before = self.cli("inspect", "--geometry")
+        result = self.batch(before, {
+            "op": "add_sequence", "id": "login", "title": "Login",
+            "participants": [{"id": "client", "label": "Client", "kind": "client"},
+                             {"id": "auth", "label": "Auth Service"},
+                             {"id": "db", "label": "Auth DB", "kind": "database"}],
+            "messages": [{"from": "client", "to": "auth", "label": "POST /auth/login"},
+                         {"from": "auth", "to": "db", "label": "find user"},
+                         {"from": "auth", "to": "auth", "label": "check password"},
+                         {"divider": "Success"},
+                         {"from": "auth", "to": "client", "label": "tokens", "reply": True},
+                         {"note": "401 on a wrong password"}],
+        })
+        frame = result["changes"][0]
+        after = self.cli("inspect", "--geometry", "--style")
+        nodes = {node["id"]: node for node in after["nodes"]}
+        edges = {edge["id"]: edge for edge in after["edges"]}
+        fx, fy, fw, fh = nodes["login"]["bounds"]
+        self.assertEqual([frame["x"], frame["y"], frame["width"], frame["height"]], [fx, fy, fw, fh])
+        for node in before["nodes"]:
+            x, y, w, h = node["bounds"]
+            if node["parent"] == nodes["login"]["parent"]:
+                self.assertTrue(fx + fw <= x or x + w <= fx or fy + fh <= y or y + h <= fy)
+        lifelines = [nodes[f"login.{key}"] for key in ("client", "auth", "db")]
+        self.assertTrue(all(node["parent"] == "login" for node in lifelines))
+        self.assertTrue(all("umlLifeline" in node["style"] for node in lifelines))
+        self.assertEqual(sorted(node["bounds"][0] for node in lifelines), [node["bounds"][0] for node in lifelines])
+        for node in lifelines:
+            x, y, w, h = node["bounds"]
+            self.assertTrue(0 <= x and x + w <= fw and 0 <= y and y + h <= fh)
+        self.assertEqual((edges["login.msg-1"]["from"], edges["login.msg-1"]["to"]), ("login.client", "login.auth"))
+        self.assertIn("dashed=1", edges["login.msg-5"]["style"])
+        self.assertEqual(nodes["login.divider-4"]["label"], "Success")
+        self.assertEqual(nodes["login.note-6"]["label"], "401 on a wrong password")
+        exits = [float(re.search(r"exitY=([0-9.]+)", edges[f"login.msg-{row}"]["style"]).group(1))
+                 for row in (1, 2, 3, 5)]
+        self.assertEqual(exits, sorted(exits))
+        self.assertTrue(all(0 < value < 1 for value in exits))
+
+        latest = self.cli("inspect")
+        self.batch(latest, {"op": "remove", "id": "login", "cascade": True})
+        remaining = self.cli("inspect")
+        self.assertFalse(any(node["id"].startswith("login") for node in remaining["nodes"]))
+        self.assertEqual(remaining["edges"], before_edges(before))
+
+    def test_sequence_rejects_unknown_participants_without_writing(self):
+        before = self.cli("inspect")
+        error = self.batch(before, {
+            "op": "add_sequence", "id": "seq", "participants": [{"id": "a", "label": "A"}],
+            "messages": [{"from": "a", "to": "b", "label": "?"}]}, code=2)
+        self.assertEqual(error["error"], "unknown_cell")
+        self.assertEqual((error["operation"], error["item"]), (0, 0))
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_page_replace_and_apply_retry_while_the_file_is_unreadable(self):
+        before = self.cli("inspect")
+        self.file.write_bytes(b"<mxfile><diagram")
+        page = '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel>'
+        replaced = self.replace_page(before["revision"], page, "--page", "login", code=2)
+        self.assertEqual(replaced["error"], "busy")
+        applied = self.batch(before, {"op": "set_label", "id": "w2", "label": "Orders"}, code=2)
+        self.assertEqual(applied["error"], "busy")
+        pages = self.cli("apply", data={"revision": before["revision"], "operations": [
+            {"op": "add_page", "id": "flows"}]}, code=2)
+        self.assertEqual(pages["error"], "busy")
+        self.assertEqual(self.file.read_bytes(), b"<mxfile><diagram")
+
+    def test_writes_report_busy_while_another_writer_is_saving(self):
+        before = self.cli("inspect")
+        page = '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel>'
+        saving = ValueError("File is being written")
+        with mock.patch.object(edits, "read_snapshot", side_effect=saving):
+            with self.assertRaises(edits.EditError) as replaced:
+                edits.replace_page(self.file, page.encode(), before["revision"], "login")
+            with self.assertRaises(edits.EditError) as applied:
+                edits.apply(self.file, {"revision": before["revision"], "page": before["page"],
+                                        "operations": [{"op": "set_label", "id": "w2", "label": "Orders"}]})
+        self.assertEqual((replaced.exception.code, applied.exception.code), ("busy", "busy"))
+        self.assertEqual(self.file.read_bytes(), self.original)
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,27 @@ STYLES = {
 }
 CELL_STYLE = "html=1;whiteSpace=wrap;fontColor=#172033;fontSize=14;strokeWidth=1.5;"
 EDGE_STYLE = "edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;"
+MODEL_ATTRIBUTES = {"grid": "1", "gridSize": "10", "guides": "1", "tooltips": "1", "connect": "1",
+                    "arrows": "1", "fold": "1", "page": "1", "pageScale": "1", "math": "0", "shadow": "0"}
+# Sequence layout, relative to the frame that contains it.
+SEQ_PAD = 24
+SEQ_TOP = 48
+SEQ_HEADER = 40
+SEQ_ROW = 44
+SEQ_LIFELINE_WIDTH = 140
+SEQ_MAX_ITEMS = 200
+SEQ_MAX_PARTICIPANTS = 12
+SEQ_RESERVED = re.compile(r"(msg|divider|note)-[0-9]+")  # IDs of generated rows
+FRAME_STYLE = ("shape=umlFrame;whiteSpace=wrap;html=1;container=1;collapsible=0;recursiveResize=0;"
+               "fillColor=none;strokeColor=#64748B;fontColor=#172033;fontSize=13;fontStyle=1;height=30;")
+LIFELINE_STYLE = ("shape=umlLifeline;perimeter=lifelinePerimeter;whiteSpace=wrap;html=1;container=1;"
+                  "collapsible=0;recursiveResize=0;outlineConnect=0;size=40;fontColor=#172033;fontSize=13;")
+MESSAGE_STYLE = ("html=1;verticalAlign=bottom;rounded=0;fontSize=12;fontColor=#172033;"
+                 "exitPerimeter=0;entryPerimeter=0;")
+DIVIDER_STYLE = ("text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacingLeft=10;"
+                 "fontStyle=1;fontSize=12;fontColor=#172033;fillColor=#F1F5F9;strokeColor=none;")
+NOTE_STYLE = ("text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacingLeft=10;"
+              "fontStyle=2;fontSize=12;fontColor=#475569;strokeColor=none;fillColor=none;")
 
 
 class EditError(ValueError):
@@ -73,6 +94,32 @@ class Document:
                 if page_id in self.pages:
                     raise EditError(f"Duplicate page ID {page_id!r}", "invalid_diagram")
                 self.pages[page_id] = page
+
+    def ensure_file(self):
+        """Wrap a bare graph model in mxfile and give every page a stable ID attribute."""
+        if self.root.tag == "mxGraphModel":
+            model = self.root
+            self.root = ET.Element("mxfile")
+            page = ET.SubElement(self.root, "diagram", id=ROOT_PAGE, name="Page-1")
+            page.append(model)
+            self.pages = {ROOT_PAGE: page}
+        for page_id, page in self.pages.items():
+            page.set("id", page_id)
+
+    def add_page(self, page_id, name):
+        self.ensure_file()
+        if not ID_PATTERN.fullmatch(page_id):
+            raise EditError(f"Invalid page ID {page_id!r}")
+        if page_id in self.pages:
+            raise EditError(f"Page {page_id!r} already exists", "duplicate_id", id=page_id)
+        page = ET.SubElement(self.root, "diagram", id=page_id, name=name)
+        self.pages[page_id] = page
+        return page
+
+    def page(self, page_id):
+        if page_id not in self.pages:
+            raise EditError(f"Unknown page {page_id!r}", "unknown_page", pages=list(self.pages))
+        return self.pages[page_id]
 
     def model(self, page_id):
         if page_id not in self.pages:
@@ -438,10 +485,170 @@ def remove(page, operation):
     return {"id": cell.id, "removed": sorted(removing)}
 
 
+def style_colors(kind):
+    if kind not in STYLES:
+        raise EditError(f"Unknown node kind {kind!r}", kinds=list(STYLES))
+    return "".join(part + ";" for part in STYLES[kind][0].split(";")
+                   if part.startswith(("fillColor=", "strokeColor=")))
+
+
+def flag(item, name):
+    value = item.get(name, False)
+    if type(value) is not bool:
+        raise EditError(f"{name} must be a boolean")
+    return value
+
+
+def add_sequence(page, operation):
+    """Lay out a UML sequence diagram inside one frame, so it moves and is removed as a unit."""
+    fields(operation, ("id", "participants", "messages"), ("title", "placement"))
+    frame_id = new_id(page, operation["id"])
+    participants = operation["participants"]
+    items = operation["messages"]
+    if not isinstance(participants, list) or not 1 <= len(participants) <= SEQ_MAX_PARTICIPANTS:
+        raise EditError(f"participants must be an array of 1 to {SEQ_MAX_PARTICIPANTS} objects")
+    if not isinstance(items, list) or not 1 <= len(items) <= SEQ_MAX_ITEMS:
+        raise EditError(f"messages must be an array of 1 to {SEQ_MAX_ITEMS} objects")
+
+    lanes = {}
+    for index, participant in enumerate(participants):
+        if not isinstance(participant, dict):
+            raise EditError("Each participant must be an object", participant=index)
+        fields(participant, ("id", "label"), ("kind",))
+        key = string(participant["id"], "participant id")
+        if not ID_PATTERN.fullmatch(key) or key in lanes or SEQ_RESERVED.fullmatch(key):
+            raise EditError(f"Invalid, reserved or duplicate participant ID {key!r}", participant=index)
+        lanes[key] = index
+
+    rows = []
+    span_width = 0
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise EditError("Each message must be an object", item=index)
+        if "divider" in item or "note" in item:
+            kind = "divider" if "divider" in item else "note"
+            fields(item, (kind,))
+            rows.append((kind, label_value(item[kind])))
+            continue
+        fields(item, ("from", "to"), ("label", "reply"))
+        ends = []
+        for end in ("from", "to"):
+            key = string(item[end], end)
+            if key not in lanes:
+                raise EditError(f"Unknown participant {key!r}", "unknown_cell", item=index,
+                                participants=list(lanes))
+            ends.append(key)
+        label = label_value(item.get("label", ""))
+        rows.append(("message", (*ends, label, flag(item, "reply"))))
+        span = max(1, abs(lanes[ends[0]] - lanes[ends[1]]))
+        span_width = max(span_width, (len(label) * 7 + 48) / span)
+
+    spacing = round(min(400, max(200, span_width)))
+    width = 2 * SEQ_PAD + (len(lanes) - 1) * spacing + SEQ_LIFELINE_WIDTH
+    body = sum(SEQ_ROW + (20 if kind == "message" and value[0] == value[1] else 0) for kind, value in rows)
+    lifeline_height = SEQ_HEADER + SEQ_ROW // 2 + body + SEQ_ROW // 2
+    height = SEQ_TOP + lifeline_height + SEQ_PAD
+    x, y = page.placement(operation.get("placement"), width, height)
+
+    title = label_value(operation.get("title", ""))
+    frame = ET.Element("mxCell", id=frame_id, vertex="1", parent=page.layer(),
+                       style=FRAME_STYLE + f"width={max(120, len(title) * 8 + 40)};")
+    geometry = ET.SubElement(frame, "mxGeometry", width=str(width), height=str(height),
+                             attrib={"as": "geometry"})
+    position(geometry, x, y)
+    page.append(frame).set_label(title)
+
+    def child(cell_id, style, bx, by, bw, bh, label):
+        cell = ET.Element("mxCell", id=new_id(page, cell_id), vertex="1", parent=frame_id, style=style)
+        ET.SubElement(cell, "mxGeometry", x=str(bx), y=str(by), width=str(bw), height=str(bh),
+                      attrib={"as": "geometry"})
+        page.append(cell).set_label(label)
+
+    centers = {}
+    for participant in participants:
+        key = participant["id"]
+        left = SEQ_PAD + lanes[key] * spacing
+        centers[key] = left + SEQ_LIFELINE_WIDTH / 2
+        style = LIFELINE_STYLE + style_colors(string(participant.get("kind", "service"), "kind"))
+        child(f"{frame_id}.{key}", style, left, SEQ_TOP, SEQ_LIFELINE_WIDTH, lifeline_height,
+              label_value(participant["label"]))
+
+    def fraction(row_y):
+        return round((row_y - SEQ_TOP) / lifeline_height, 4)
+
+    row_y = SEQ_TOP + SEQ_HEADER + SEQ_ROW // 2
+    for row, (kind, value) in enumerate(rows, 1):
+        if kind != "message":
+            style = DIVIDER_STYLE if kind == "divider" else NOTE_STYLE
+            child(f"{frame_id}.{kind}-{row}", style, 8, row_y - 14, width - 16, 28, value)
+            row_y += SEQ_ROW
+            continue
+        source, target, label, reply = value
+        style = MESSAGE_STYLE + ("dashed=1;endArrow=open;endFill=0;" if reply else "endArrow=block;endFill=1;")
+        end_y = row_y + 20 if source == target else row_y
+        style += f"exitX=0.5;exitY={fraction(row_y)};entryX=0.5;entryY={fraction(end_y)};"
+        if source == target:
+            style += "align=left;spacingLeft=4;verticalAlign=middle;"
+        edge = ET.Element("mxCell", id=new_id(page, f"{frame_id}.msg-{row}"), edge="1", parent=frame_id,
+                          source=f"{frame_id}.{source}", target=f"{frame_id}.{target}", style=style)
+        geometry = ET.SubElement(edge, "mxGeometry", attrib={"as": "geometry", "relative": "1"})
+        if source == target:
+            points = ET.SubElement(geometry, "Array", attrib={"as": "points"})
+            for point_y in (row_y, end_y):
+                ET.SubElement(points, "mxPoint", x=str(centers[source] + 48), y=str(point_y))
+        page.append(edge).set_label(label)
+        row_y = end_y + SEQ_ROW
+    return {"id": frame_id, "x": x, "y": y, "width": width, "height": height}
+
+
 OPERATIONS = {
     "add_node": add_node, "connect": connect, "set_label": set_label,
-    "move_node": move_node, "remove": remove,
+    "move_node": move_node, "remove": remove, "add_sequence": add_sequence,
 }
+
+
+def page_name(value):
+    name = label_value(string(value, "name"))
+    if not name.strip():
+        raise EditError("name must contain visible text")
+    return name
+
+
+def add_page(document, operation):
+    fields(operation, ("id",), ("name",))
+    page_id = string(operation["id"], "id")
+    page = document.add_page(page_id, page_name(operation.get("name", page_id)))
+    model = ET.SubElement(page, "mxGraphModel", attrib=MODEL_ATTRIBUTES)
+    root = ET.SubElement(model, "root")
+    ET.SubElement(root, "mxCell", id="0")
+    ET.SubElement(root, "mxCell", id="1", parent="0")
+    return {"id": page_id}
+
+
+def rename_page(document, operation):
+    fields(operation, ("id", "name"))
+    document.ensure_file()
+    page = document.page(string(operation["id"], "id"))
+    name = page_name(operation["name"])
+    if page.get("name") == name:
+        return None
+    page.set("name", name)
+    return {"id": operation["id"]}
+
+
+def remove_page(document, operation):
+    fields(operation, ("id",))
+    document.ensure_file()
+    page_id = string(operation["id"], "id")
+    page = document.page(page_id)
+    if len(document.pages) == 1:
+        raise EditError("Cannot remove the only page")
+    document.root.remove(page)
+    del document.pages[page_id]
+    return {"id": page_id}
+
+
+PAGE_OPERATIONS = {"add_page": add_page, "rename_page": rename_page, "remove_page": remove_page}
 
 
 @contextmanager
@@ -469,6 +676,16 @@ def file_lock(path):
         yield
 
 
+def current_snapshot(path):
+    """Read the file before a write. Another writer may be mid-save, so ask the caller to retry."""
+    try:
+        return read_snapshot(path)
+    except EditError:
+        raise
+    except (ValueError, ET.ParseError) as error:
+        raise EditError(f"The file is not readable yet: {error}", "busy") from error
+
+
 def require_revision(snapshot, revision):
     if snapshot["version"] != revision:
         raise EditError("File changed since the edit began", "conflict", revision=snapshot["version"])
@@ -485,7 +702,7 @@ def atomic_save(path, data, revision):
             out.flush()
             os.fsync(out.fileno())
         name.chmod(stat.S_IMODE(path.stat().st_mode))
-        require_revision(read_snapshot(path), revision)
+        require_revision(current_snapshot(path), revision)
         name.replace(path)
         return hashlib.sha256(data).hexdigest()
     finally:
@@ -500,11 +717,7 @@ def replace_diagram(path, data, revision):
     validate_diagram(data.decode("utf-8-sig"))
     proposed = hashlib.sha256(data).hexdigest()
     with file_lock(path):
-        try:
-            snapshot = read_snapshot(path)
-        except (ValueError, ET.ParseError) as error:
-            # Another writer may be mid-save: let the editor retry instead of giving up.
-            raise EditError(f"The file is not readable yet: {error}", "busy") from error
+        snapshot = current_snapshot(path)
         if snapshot["version"] == proposed:
             return {"revision": proposed}
         require_revision(snapshot, revision)
@@ -524,34 +737,82 @@ def inspect(path, page_id=None, match=None, geometry=False, style=False):
 
 
 def apply(path, request):
-    if not isinstance(request, dict) or set(request) != {"revision", "page", "operations"}:
-        raise EditError("Provide a JSON object with revision, page and operations")
+    if (not isinstance(request, dict) or not {"revision", "operations"} <= set(request)
+            or not set(request) <= {"revision", "page", "operations"}):
+        raise EditError("Provide a JSON object with revision, operations and, for cell edits, page")
     revision = string(request["revision"], "revision")
-    page_id = string(request["page"], "page")
+    page_id = string(request["page"], "page") if "page" in request else None
     operations = request["operations"]
     if not isinstance(operations, list):
         raise EditError("operations must be an array")
     with file_lock(path):
-        snapshot = read_snapshot(path)
+        snapshot = current_snapshot(path)
         require_revision(snapshot, revision)
         document = Document(snapshot["xml"])
-        page = document.model(page_id)
+        edited = {}
         changes = []
         for index, operation in enumerate(operations):
             try:
-                result = page.apply(operation)
+                name = operation.get("op") if isinstance(operation, dict) else None
+                if name in PAGE_OPERATIONS:
+                    result = PAGE_OPERATIONS[name](document, operation)
+                    if name == "remove_page":
+                        edited.pop(operation["id"], None)
+                else:
+                    if page_id is None:
+                        raise EditError("Name the page for cell operations")
+                    if page_id not in edited:
+                        edited[page_id] = document.model(page_id)
+                    result = edited[page_id].apply(operation)
             except EditError as error:
                 error.details["operation"] = index
                 raise
             if result is not None:
                 changes.append({"op": operation["op"], **result})
         if changes:
-            page.check_references()
-            page.save_model()
+            for page in edited.values():
+                page.check_references()
+                page.save_model()
             data = ET.tostring(document.root, encoding="utf-8", xml_declaration=True)
             ET.fromstring(data)
             revision = atomic_save(path, data, revision)
-        return {"revision": revision, "page": page_id, "changes": changes}
+        result = {"revision": revision, "changes": changes}
+        if page_id is not None:
+            result["page"] = page_id
+        return result
+
+
+def replace_page(path, data, revision, page_id, name=None):
+    """Replace or add one page from a graph model, keeping the other pages as they are."""
+    if len(data) > MAX_BYTES:
+        raise EditError("Result exceeds the viewer's 16 MiB limit")
+    model = xml_root(data.decode("utf-8-sig"))
+    if model.tag == "diagram":
+        name = name or model.get("name")
+        model = model.find("mxGraphModel")
+    if model is None or model.tag != "mxGraphModel":
+        raise EditError("Pass one page as <mxGraphModel> or <diagram> with an uncompressed model")
+    Page(model, model, False).check_references()
+    with file_lock(path):
+        snapshot = current_snapshot(path)
+        require_revision(snapshot, revision)
+        document = Document(snapshot["xml"])
+        document.ensure_file()
+        page_id = string(page_id, "page")
+        if page_id in document.pages:
+            page = document.pages[page_id]
+            page.text = None
+            for element in list(page):
+                page.remove(element)
+        else:
+            page = document.add_page(page_id, page_id)
+        if name is not None:
+            page.set("name", page_name(name))
+        page.append(model)
+        output = ET.tostring(document.root, encoding="utf-8", xml_declaration=True)
+        if hashlib.sha256(output).hexdigest() == revision:
+            return {"revision": revision, "page": page_id}
+        return {"revision": atomic_save(path, output, revision), "page": page_id}
 
 
 def main(argv=None):
@@ -568,6 +829,8 @@ def main(argv=None):
     replace = commands.add_parser("replace", help="Replace the file with draw.io XML read from stdin")
     replace.add_argument("diagram", type=Path)
     replace.add_argument("--revision", required=True, help="Revision from inspect before editing")
+    replace.add_argument("--page", help="Replace or add only this page; stdin holds its <mxGraphModel>")
+    replace.add_argument("--name", help="Page name, with --page")
     args = parser.parse_args(argv)
     try:
         path = args.diagram.expanduser().resolve(strict=True)
@@ -575,6 +838,11 @@ def main(argv=None):
             result = inspect(path, args.page, args.match, args.geometry, args.style)
         elif args.command == "apply":
             result = apply(path, json.load(sys.stdin))
+        elif args.page is not None:
+            result = replace_page(path, sys.stdin.buffer.read(MAX_BYTES + 1), args.revision,
+                                  args.page, args.name)
+        elif args.name is not None:
+            raise EditError("--name requires --page")
         else:
             result = replace_diagram(path, sys.stdin.buffer.read(MAX_BYTES + 1), args.revision)
     except (OSError, ValueError, ET.ParseError) as error:
