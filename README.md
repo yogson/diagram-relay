@@ -39,6 +39,10 @@ Start a new chat in a local workspace. Try these requests in sequence:
 
 For local development, use `codex plugin marketplace add .` from the checkout instead of the GitHub marketplace command. See the [Codex plugin guide](https://developers.openai.com/codex/plugins/build).
 
+## Edit with compact commands
+
+Ask Codex for a change in plain language. The plugin reads a compact graph summary and sends a batch of operations to the local file. You can use the [same JSON commands](CLI.md) from the terminal.
+
 ## What happens on save
 
 1. While the tab is connected, Python checks file metadata every 75 ms and reads the file on change. It checks XML structure and waits for recovery if an editor temporarily removes or truncates the file.
@@ -49,7 +53,7 @@ For local development, use `codex plugin marketplace add .` from the checkout in
 
 The server binds to IPv4 loopback and serves one chosen file in read-only mode. Other processes on that machine can read the local stream. The page loads code from `https://embed.diagrams.net` and passes the diagram XML into that hosted frame using `postMessage`. Use a file you are comfortable viewing with that service. Changes flow from the file to the viewer. Save edits in the original file.
 
-Use UTF-8 draw.io XML up to 16 MiB. The service checks the outer document structure. The embedded viewer handles compressed page payloads. For agent edits prefer uncompressed XML. Keep stable IDs, and use **Fit** after expanding a diagram beyond its original bounds. If the hosted viewer fails to load, check connectivity and choose **Retry**.
+Use UTF-8 draw.io XML up to 16 MiB. The service checks the outer document structure. The embedded viewer handles compressed page payloads. The edit commands can read compressed pages and save the changed page as plain XML. Keep stable IDs, and use **Fit** after expanding a diagram beyond its original bounds. If the hosted viewer fails to load, check connectivity and choose **Retry**.
 
 ## Development
 

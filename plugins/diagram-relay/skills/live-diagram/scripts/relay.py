@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -116,7 +117,10 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Use 'relay.py inspect --help' or 'relay.py apply --help' for JSON edits.",
+    )
     parser.add_argument("diagram", type=Path, help="Local UTF-8 draw.io XML file")
     parser.add_argument("--port", type=int, default=8766, help="Loopback port (0 selects a free port)")
     parser.add_argument("--open", action="store_true", help="Open the viewer in the default browser")
@@ -145,4 +149,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in {"inspect", "apply"}:
+        from edits import main as edit_main
+        sys.exit(edit_main(sys.argv[1:]))
     main()
