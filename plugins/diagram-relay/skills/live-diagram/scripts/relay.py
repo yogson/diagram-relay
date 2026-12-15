@@ -123,7 +123,7 @@ def main():
     )
     parser.add_argument("diagram", type=Path, help="Local UTF-8 draw.io XML file")
     parser.add_argument("--port", type=int, default=8766, help="Loopback port (0 selects a free port)")
-    parser.add_argument("--open", action="store_true", help="Open the viewer in the default browser")
+    parser.add_argument("--open", action="store_true", help="Open the draw.io editor in the default browser")
     args = parser.parse_args()
     path = args.diagram.expanduser().resolve()
     if not path.is_file():
