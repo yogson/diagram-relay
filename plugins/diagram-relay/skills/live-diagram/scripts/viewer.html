@@ -21,11 +21,13 @@
     padding: 7px 12px; border-radius: 8px; cursor: pointer }
   button:hover { background: #e7eef3 }
   button:disabled { opacity: .5; cursor: default }
+  #page { color: #8a5a00; font-size: 13px }
   iframe { border: none; width: 100%; height: 100%; min-height: 0 }
 </style>
 <header>
   <strong>Diagram Relay</strong>
   <span id="name"></span>
+  <span id="page" role="status" hidden></span>
   <output aria-live="polite"></output>
   <button id="download" hidden>Download draft</button>
   <button id="fit" disabled>Fit</button>
@@ -42,6 +44,7 @@
   const fit = document.getElementById("fit")
   const retry = document.getElementById("retry")
   const download = document.getElementById("download")
+  const pageHint = document.getElementById("page")
   download.textContent = local("Download draft", "Скачать черновик")
   fit.textContent = local("Fit", "Вписать")
   retry.textContent = local("Retry", "Повторить")
@@ -61,6 +64,8 @@
   let saveTimer
   let ownRevisions = []
   let deferred = null
+  let shownXml = null
+  let probe = null
 
   function status() {
     let text
@@ -92,12 +97,12 @@
     frame.contentWindow.postMessage(JSON.stringify(message), origin)
   }
 
-  function canonical(xml) {
+  function pages(xml) {
     // Compare diagram content, not serialization: attribute order, view settings and number format vary.
     const doc = new DOMParser().parseFromString(xml, "application/xml")
     if (doc.getElementsByTagName("parsererror").length) return null
     const top = doc.documentElement
-    const pages = top.tagName === "mxfile"
+    const elements = top.tagName === "mxfile"
       ? [...top.children].filter(element => element.tagName === "diagram") : [top]
     const node = element => [
       element.tagName,
@@ -106,18 +111,78 @@
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
       [...element.children].map(node)
     ]
-    return JSON.stringify(pages.map(page => {
+    return elements.map((page, index) => {
       const model = page.tagName === "mxGraphModel" ? page : page.querySelector(":scope > mxGraphModel")
       const root = model?.querySelector(":scope > root")
-      return root ? node(root) : page.textContent.trim()
-    }))
+      return {
+        // draw.io fills in a page ID and name the file may lack, so keep the raw attributes too.
+        id: page.getAttribute("id"),
+        name: page.getAttribute("name"),
+        key: page.getAttribute("id") || "page-" + (index + 1),
+        label: page.getAttribute("name") || local("Page ", "Страница ") + (index + 1),
+        content: JSON.stringify(root ? node(root) : page.textContent.trim())
+      }
+    })
+  }
+
+  function samePages(a, b) {
+    // Page order, names and cells. Scroll position (dx, dy) and other view settings are left out.
+    // An ID or name only one side has is one draw.io generated, not a change.
+    const x = a && pages(a)
+    const y = b && pages(b)
+    if (!x || !y || x.length !== y.length) return false
+    const same = (one, two) => one === null || two === null || one === two
+    return x.every((page, index) => page.content === y[index].content
+      && same(page.id, y[index].id) && same(page.name, y[index].name))
+  }
+
+  function changedPage(before, after) {
+    // The page to show after a merge: a page the file just gained, otherwise the first changed one.
+    const list = pages(after)
+    const old = new Map((pages(before) || []).map(page => [page.key, page.content]))
+    if (!list || list.length < 2) return null
+    const changed = list.map((page, index) => ({...page, index, count: list.length}))
+      .filter(page => old.get(page.key) !== page.content)
+    return changed.find(page => !old.has(page.key)) || changed[0] || null
+  }
+
+  function showPage(target) {
+    // draw.io has no "select page" message. Ask which page is open (an empty viewbox
+    // only replies), then step through pages with the editor's own next/previous actions.
+    // update() holds the next merge until the probe settles, so the page list cannot change meanwhile.
+    clearTimeout(probe?.timer)
+    probe = {target, timer: setTimeout(() => {
+      probe = null
+      hintPage(target)
+      update()
+    }, 2000)}
+    send({action: "viewbox", viewbox: null})
+  }
+
+  function hintPage(target) {
+    pageHint.textContent = local("Updated page: ", "Изменена страница: ") + target.label
+    pageHint.hidden = false
+  }
+
+  function stepToPage(current) {
+    const {target} = probe
+    clearTimeout(probe.timer)
+    probe = null
+    update()
+    if (typeof current !== "number") hintPage(target)
+    if (typeof current !== "number" || current === target.index) return
+    const forward = ((target.index - current) % target.count + target.count) % target.count
+    const steps = forward <= target.count / 2 ? forward : target.count - forward
+    const action = forward <= target.count / 2 ? "nextPage" : "previousPage"
+    for (let step = 0; step < steps; step++) send({action: "invokeAction", actionName: action})
+    send({action: "fit", border: 28, maxScale: 1.4})
   }
 
   function keepDeferred(merged) {
     // An edit made while a merge was in flight arrives as an autosave we could not apply yet.
     const xml = deferred
     deferred = null
-    if (xml !== null && merged && canonical(xml) !== canonical(merged.xml)) {
+    if (xml !== null && merged && !samePages(xml, merged.xml)) {
       draft = xml
       scheduleSave()
     }
@@ -133,7 +198,7 @@
   }
 
   function update() {
-    if (ready && latest && !pending && !failed && !draft && latest.version !== shown) {
+    if (ready && latest && !pending && !probe && !failed && !draft && latest.version !== shown) {
       pending = latest
       if (shown) send({action: "merge", xml: pending.xml})
       else send({action: "load", xml: pending.xml, readOnly: false, autosave: 1})
@@ -174,6 +239,7 @@
         }
         if (latest?.version === base || latest?.version === revision) latest = null
         shown = revision
+        shownXml = xml
         if (draft === xml) draft = null
       }
     } catch {
@@ -216,11 +282,20 @@
       // draw.io also emits autosave while applying a merge, before its acknowledgement.
       // Keep the last one and decide after the merge whether it holds a user edit.
       if (pending) deferred = message.xml
-      else {
+      else if (!saving && samePages(message.xml, shownXml)) {
+        // Switching pages or scrolling also autosaves. Nothing changed, so keep the file as it is,
+        // and merge a revision that waited for the draft.
+        draft = null
+        clearTimeout(saveTimer)
+        update()
+      } else {
         draft = message.xml
         scheduleSave()
       }
-    } else if (message.error && pending) {
+    } else if (message.event === "viewbox" && probe) {
+      stepToPage(message.currentPage)
+    } else if (message.error && pending && message.error !== "unknownMessage") {
+      // An unknown message is only our page probe on an older editor; the probe timer handles it.
       fail()
     } else if (pending && message.event === (shown ? "merge" : "load")) {
       clearTimeout(watchdog)
@@ -230,9 +305,14 @@
       }
       if (!shown) send({action: "fit", border: 28, maxScale: 1.4})
       const merged = pending
+      const target = shown ? changedPage(shownXml, merged.xml) : null
       shown = merged.version
+      shownXml = merged.xml
       pending = null
+      pageHint.hidden = true
+      // draw.io autosaves during every merge; only a real user edit becomes a draft here.
       keepDeferred(merged)
+      if (target && !draft) showPage(target)
       update()
     }
   })

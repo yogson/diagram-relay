@@ -36,7 +36,7 @@ For a new file, write a complete UTF-8 draw.io document with stable page and cel
 
 For an existing file, capture its current revision with `inspect` before reading and editing the XML. Keep page and cell IDs for surviving elements and preserve unrelated pages, styles and geometry. If the affected page is compressed, decode its model before editing and save that page as XML inside the existing document. Check new edges reference the intended cells. Write the new XML to a temporary file and run `python3 "<absolute skill directory>/scripts/relay.py" replace design.drawio --revision REVISION < updated.drawio`. The command checks the revision and replaces the file atomically. If the file changed, read it again and reapply the requested change.
 
-To add or rebuild one page, pass only its `<mxGraphModel>` and add `--page PAGE_ID` (plus `--name "Page name"` for a new page or a rename). The other pages stay as they are. Pages appear in the same editor tab; tell the user to pick the new page in the page bar at the bottom of the editor.
+To add or rebuild one page, pass only its `<mxGraphModel>` and add `--page PAGE_ID` (plus `--name "Page name"` for a new page or a rename). The other pages stay as they are. Pages appear in the same editor tab, and the editor switches to the page a change added or edited. Other pages stay one click away in the page bar at the bottom.
 
 ## Edit with JSON
 
