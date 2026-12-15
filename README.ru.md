@@ -20,20 +20,17 @@ python3 relay.py examples/service.drawio --open
 
 ## Плагин Codex
 
-Плагин включает навык live-diagram и сам сервер. Для установки через Codex CLI выполни команды:
+Установи версию из PR №1 одной строкой в терминале:
 
 ```sh
-codex plugin marketplace add yogson/diagram-relay
-codex plugin add diagram-relay@diagram-relay-local
+codex plugin marketplace add yogson/diagram-relay --ref feat/json-diagram-edits && codex plugin add diagram-relay@diagram-relay-local
 ```
 
-В новом чате попробуй последовательно дать три команды.
+Открой новый локальный чат Codex и опиши схему.
 
-> Открой Diagram Relay. Нарисуй в design.drawio клиента, балансировщик и три воркера. Покажи схему.
+> Используй Diagram Relay. Покажи живую схему с балансировщиком, тремя воркерами, PostgreSQL и Redis.
 
-> Добавь общую базу PostgreSQL и кэш Redis для всех воркеров.
-
-> Вынеси аутентификацию в отдельный сервис. Балансировщик пересылает ему запрос на вход. Запрос с токеном балансировщик отправляет прямо одному из воркеров.
+Следующую правку можно попросить там же. Например, «Добавь очередь под вторым воркером». Плагин сам создаёт файл, запускает просмотрщик и обновляет схему.
 
 ## Правки командами
 

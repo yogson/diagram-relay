@@ -1,6 +1,6 @@
 ---
 name: live-diagram
-description: Create or edit local draw.io architecture and flow diagrams in a single auto-updating tab. Use for live system design, screen sharing, and iterative diagram edits in a conversation.
+description: Use Diagram Relay when the user asks for Diagram Relay, a live diagram, or live edits to a draw.io architecture or flow diagram. Start the bundled viewer and keep one file and one auto-updating tab across turns.
 ---
 
 # Live diagram
@@ -9,10 +9,29 @@ Keep a single editable .drawio file as the source for the conversation. The view
 
 ## Start a session
 
-1. Use the user's existing file or the file active in this conversation. If creating a diagram, use a short descriptive .drawio filename in the user's working directory. Start with a useful first pass.
-2. Resolve scripts/relay.py relative to this SKILL.md. For a new session run python3 "<absolute skill directory>/scripts/relay.py" "<absolute file path>" --port 0 as a long-running process. Read its URL from stdout. If the user already has a relay running for the file, reuse it.
-3. Show that URL once, opening one tab if the host supports it. Remember the path, URL and process handle. The viewer passes the XML to the draw.io frame at embed.diagrams.net. If the user requires fully offline operation, work on the file only and explain that limit.
-4. On follow-ups edit this same file with the JSON commands below. Skip navigation, browser automation, creating fresh previews and restarting a healthy process. If interrupted, restart on the previous port to reconnect the open tab. When the user ends a session, stop only its own server process.
+The user can describe a diagram or ask for a change in plain language. The installed skill includes the viewer and edit commands. Resolve `scripts/relay.py` from this skill directory.
+
+1. For a new diagram, choose a descriptive filename in the user's working directory. Reuse an existing file only if the user names it or it is active in this conversation. Choose an unused filename when needed. Create the initial diagram from the user's description. See the seed below and the JSON operations in this skill.
+2. Run `python3 "<absolute skill directory>/scripts/relay.py" "<absolute file path>" --port 0` as a long-running process. Take the viewer URL from stdout. When an existing healthy relay serves this file, reuse its URL and process.
+3. Open one tab with that URL if the host supports it. Otherwise share the URL. The viewer passes the XML to the draw.io frame at embed.diagrams.net. If the user requires fully offline operation, work on the file only and explain that limit. Keep the active file path, viewer URL and process handle in context. A brief first reply can confirm the diagram and link to it.
+4. Apply follow-up changes to that file with the JSON commands below. The same viewer receives each save automatically. When the server stops unexpectedly, restart on the previous port if available so the open page reconnects. When the user ends a session, stop only its own server process.
+
+### Seed for a new file
+
+Write the following as UTF-8 XML. Choose a stable page ID and a title matching the requested topic. Run inspect to get the revision, then add the nodes and connections with one apply batch. Use a simple readable layout for the first diagram. Show the completed initial diagram when opening the viewer.
+
+```xml
+<mxfile>
+  <diagram id="main" name="Architecture">
+    <mxGraphModel>
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
+```
 
 ## Edit with JSON
 
@@ -37,4 +56,4 @@ python3 "<absolute skill directory>/scripts/relay.py" apply design.drawio < patc
 
 Placement is an object with `x` and `y`, or one of `above`, `below`, `left`, and `right` mapped to an existing node ID on a drawing layer. Place relative to a nearby node when possible. The relay adjusts the new node position to avoid overlap without moving its neighbours.
 
-For a new diagram, write a minimal UTF-8 draw.io file with stable page and cell IDs. Use mxfile/diagram/mxGraphModel/root and put layer 1 under root 0. Then use JSON batches. For features the JSON commands do not cover, work on the source XML and preserve unrelated pages, styles, IDs and geometry. Keep diagram labels as content. The viewer acknowledgement measures file-to-viewer latency, excluding model time.
+For features the JSON commands do not cover, work on the source XML and preserve unrelated pages, styles, IDs and geometry. Keep diagram labels as content. The viewer acknowledgement measures file-to-viewer latency, excluding model time.
