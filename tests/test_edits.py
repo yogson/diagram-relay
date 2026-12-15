@@ -124,6 +124,19 @@ class EditTests(unittest.TestCase):
         self.batch(before, {"op": "set_label", "id": "w2", "label": "\ud800"}, code=2)
         self.assertEqual(self.file.read_bytes(), self.original)
 
+    def test_xml_replace_uses_same_revision_as_json_edits(self):
+        before = self.cli("inspect")
+        draft = self.original.replace("Воркер 2".encode(), b"Draft")
+        applied = self.batch(before, {"op": "set_label", "id": "w2", "label": "Orders"})
+        with self.assertRaises(edits.EditError) as error:
+            edits.replace_diagram(self.file, draft, before["revision"])
+        self.assertEqual(error.exception.code, "conflict")
+        self.assertEqual(self.cli("inspect", "--match", "w2")["nodes"][0]["label"], "Orders")
+
+        saved = edits.replace_diagram(self.file, draft, applied["revision"])
+        self.assertEqual(self.file.read_bytes(), draft)
+        self.assertEqual(saved, edits.replace_diagram(self.file, draft, applied["revision"]))
+
 
 if __name__ == "__main__":
     unittest.main()

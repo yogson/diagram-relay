@@ -16,7 +16,7 @@ python3 relay.py examples/service.drawio --open
 
 With the tab open, change the text `Воркер 2` to `Worker B` in the example file and save. Or ask your agent to make the change. The new label appears in the same tab. The example uses Russian labels and covers a load balancer, authentication, three workers, PostgreSQL and Redis.
 
-You can move shapes, edit labels and add connections in the draw.io editor. Manual changes stay in the tab and are lost on reload. Incoming changes to the same shapes can replace manual changes. Codex reads the local file.
+Move shapes, edit labels or add connections in the draw.io editor to autosave them to the local file. If the file changes before autosave can write, the editor marks the unsaved draft. Download it before reloading the file to recover the latest version on disk.
 
 To present your own document, run `python3 relay.py path/to/design.drawio --open`. Omit `--open` to print the link only. The default address is <http://127.0.0.1:8766/>. Use `--port 0` for a free port, or supply a specific port. Stop with Ctrl+C. Restarting on the same port lets a disconnected tab reconnect.
 
@@ -48,7 +48,7 @@ For small edits, the plugin can read a compact graph summary and send a batch of
 
 ## Data flow and limits
 
-The server binds to IPv4 loopback and reads one chosen file. Other processes on that machine can read the local stream. The page loads code from `https://embed.diagrams.net` and passes the diagram XML into that hosted frame using `postMessage`. Use a file you are comfortable opening with that service. The relay sends file changes to the editor.
+The server binds to IPv4 loopback and serves one chosen file. Other processes on that machine can read the local stream. The page loads code from `https://embed.diagrams.net` and exchanges diagram XML with that frame using `postMessage`. The relay accepts autosave requests from its own page and checks the file revision before writing.
 
 Use UTF-8 draw.io XML up to 16 MiB. The service checks the outer document structure. The embedded viewer handles compressed page payloads. The edit commands can read compressed pages and save the changed page as plain XML. Keep stable IDs, and use **Fit** after expanding a diagram beyond its original bounds. If the hosted viewer fails to load, check connectivity and choose **Retry**.
 
