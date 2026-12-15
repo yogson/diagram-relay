@@ -1,0 +1,122 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="app.diagrams.net">
+  <diagram id="service-architecture" name="Архитектура сервиса">
+    <mxGraphModel grid="1" gridSize="10" page="0" connect="1" arrows="1" adaptiveColors="auto">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="client" value="Клиент API" style="rounded=1;arcSize=42;whiteSpace=wrap;html=1;fillColor=#F1F5F9;strokeColor=#64748B;strokeWidth=1.6;fontColor=#172033;fontSize=14;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="30" y="250" width="130" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="lb" value="Load Balancer" style="shape=hexagon;perimeter=hexagonPerimeter2;whiteSpace=wrap;html=1;fillColor=#DBEAFE;strokeColor=#2563EB;strokeWidth=1.6;fontColor=#172033;fontSize=14;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="310" y="238" width="170" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="auth" value="Сервис аутентификации" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#FEF3C7;strokeColor=#B45309;strokeWidth=1.6;fontColor=#172033;fontSize=14;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="278" y="42" width="232" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="w1" value="Воркер 1" style="rounded=1;arcSize=18;whiteSpace=wrap;html=1;fillColor=#DCFCE7;strokeColor=#15803D;strokeWidth=1.6;fontColor=#172033;fontSize=14;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="650" y="158" width="128" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="w2" value="Воркер 2" style="rounded=1;arcSize=18;whiteSpace=wrap;html=1;fillColor=#DCFCE7;strokeColor=#15803D;strokeWidth=1.6;fontColor=#172033;fontSize=14;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="650" y="250" width="128" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="w3" value="Воркер 3" style="rounded=1;arcSize=18;whiteSpace=wrap;html=1;fillColor=#DCFCE7;strokeColor=#15803D;strokeWidth=1.6;fontColor=#172033;fontSize=14;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="650" y="342" width="128" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="pg" value="PostgreSQL&lt;br&gt;База данных" style="shape=cylinder3;boundedLbl=1;backgroundOutline=1;size=14;whiteSpace=wrap;html=1;fillColor=#EDE9FE;strokeColor=#6D28D9;strokeWidth=1.6;fontColor=#172033;fontSize=14;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="950" y="154" width="150" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="redis" value="Redis&lt;br&gt;Кэш" style="shape=process;size=.12;whiteSpace=wrap;html=1;fillColor=#FFE4E6;strokeColor=#BE123C;strokeWidth=1.6;fontColor=#172033;fontSize=14;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="950" y="323" width="150" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="request" value="1. Вход&lt;br&gt;2. Запрос с токеном" style="noEdgeStyle=1;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#2563EB;dashed=0;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.26;entryX=0;entryY=0.26;" edge="1" parent="1" source="client" target="lb">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="token" value="1. Токены" style="noEdgeStyle=1;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#B45309;dashed=0;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=0;exitY=0.74;entryX=1;entryY=0.74;" edge="1" parent="1" source="lb" target="client">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-request" value="1. Вход" style="noEdgeStyle=1;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#B45309;dashed=0;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=0.27;exitY=0;entryX=0.33;entryY=1;" edge="1" parent="1" source="lb" target="auth">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-reply" value="1. Токены" style="noEdgeStyle=1;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#B45309;dashed=0;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=0.69;exitY=1;entryX=0.73;entryY=0;" edge="1" parent="1" source="auth" target="lb">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="dispatch1" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#2563EB;dashed=0;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.17;entryX=0;entryY=0.5;" edge="1" parent="1" source="lb" target="w1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="db1" value="" style="noEdgeStyle=1;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#6D28D9;dashed=0;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.27;entryX=0;entryY=0.17;" edge="1" parent="1" source="w1" target="pg">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="cache1" value="" style="noEdgeStyle=1;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#BE123C;dashed=1;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.73;entryX=0;entryY=0.17;" edge="1" parent="1" source="w1" target="redis">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="dispatch2" value="2. Запрос с токеном" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#2563EB;dashed=0;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" edge="1" parent="1" source="lb" target="w2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="db2" value="" style="noEdgeStyle=1;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#6D28D9;dashed=0;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.27;entryX=0;entryY=0.5;" edge="1" parent="1" source="w2" target="pg">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="cache2" value="" style="noEdgeStyle=1;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#BE123C;dashed=1;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.73;entryX=0;entryY=0.5;" edge="1" parent="1" source="w2" target="redis">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="dispatch3" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#2563EB;dashed=0;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.83;entryX=0;entryY=0.5;" edge="1" parent="1" source="lb" target="w3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="db3" value="" style="noEdgeStyle=1;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#6D28D9;dashed=0;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.27;entryX=0;entryY=0.83;" edge="1" parent="1" source="w3" target="pg">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="cache3" value="" style="noEdgeStyle=1;rounded=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#BE123C;dashed=1;fontSize=12;fontColor=#243047;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.73;entryX=0;entryY=0.83;" edge="1" parent="1" source="w3" target="redis">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-detail-panel" value="" style="rounded=1;arcSize=5;fillColor=#FFFBEB;strokeColor=#D4A64E;strokeWidth=1.5;pointerEvents=0;html=1;whiteSpace=wrap;" parent="1" vertex="1">
+          <mxGeometry x="205" y="482" width="712" height="366" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-detail-title" value="Сервис аутентификации · вход по паролю" style="text;fillColor=none;strokeColor=none;align=left;verticalAlign=middle;fontColor=#78350F;fontStyle=1;fontSize=20;html=1;whiteSpace=wrap;" parent="1" vertex="1">
+          <mxGeometry x="228" y="500" width="610" height="30" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-detail-lb" value="&lt;b&gt;Load Balancer&lt;/b&gt;&lt;br&gt;Логин и пароль" style="rounded=1;arcSize=14;fillColor=#DBEAFE;strokeColor=#2563EB;strokeWidth=1.5;fontColor=#172033;fontSize=14;html=1;whiteSpace=wrap;" parent="1" vertex="1">
+          <mxGeometry x="30" y="580" width="136" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-find-account" value="&lt;b&gt;Найти аккаунт&lt;/b&gt;&lt;br&gt;по логину" style="rounded=1;arcSize=14;fillColor=#FEF3C7;strokeColor=#B45309;strokeWidth=1.5;fontColor=#512D12;fontSize=14;html=1;whiteSpace=wrap;" parent="1" vertex="1">
+          <mxGeometry x="236" y="580" width="154" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-compare" value="&lt;b&gt;Проверить пароль&lt;/b&gt;&lt;br&gt;Сверить хэш пароля с хэшем из базы" style="rounded=1;arcSize=14;fillColor=#FEF3C7;strokeColor=#B45309;strokeWidth=1.5;fontColor=#512D12;fontSize=14;html=1;whiteSpace=wrap;" parent="1" vertex="1">
+          <mxGeometry x="458" y="556" width="190" height="108" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-issue" value="&lt;b&gt;Выдать токены&lt;/b&gt;&lt;br&gt;Тикет · 5 минут&lt;br&gt;Refresh-токен · 24 ч" style="rounded=1;arcSize=14;fillColor=#FEF3C7;strokeColor=#B45309;strokeWidth=1.5;fontColor=#512D12;fontSize=14;html=1;whiteSpace=wrap;" parent="1" vertex="1">
+          <mxGeometry x="724" y="561" width="164" height="98" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-detail-client" value="&lt;b&gt;Клиент API&lt;/b&gt;&lt;br&gt;Оба токена&lt;br&gt;через LB" style="rounded=1;arcSize=14;fillColor=#DBEAFE;strokeColor=#2563EB;strokeWidth=1.5;fontColor=#172033;fontSize=14;html=1;whiteSpace=wrap;" parent="1" vertex="1">
+          <mxGeometry x="973" y="580" width="127" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-db" value="&lt;b&gt;PostgreSQL&lt;/b&gt;&lt;br&gt;Аккаунты и хэши&lt;br&gt;паролей" style="shape=cylinder3;boundedLbl=1;backgroundOutline=1;size=14;fillColor=#EDE9FE;strokeColor=#6D28D9;strokeWidth=1.5;fontColor=#35175D;fontSize=14;html=1;whiteSpace=wrap;" parent="1" vertex="1">
+          <mxGeometry x="236" y="733" width="190" height="87" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-deny" value="Отказать во входе" style="rounded=1;arcSize=14;fillColor=#FFF1F2;strokeColor=#BE123C;strokeWidth=1.5;fontColor=#881337;fontSize=14;html=1;whiteSpace=wrap;" parent="1" vertex="1">
+          <mxGeometry x="474" y="747" width="158" height="54" as="geometry" />
+        </mxCell>
+        <mxCell id="auth-detail-request" value="" style="noEdgeStyle=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#475569;fontColor=#243047;fontSize=12;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" parent="1" edge="1" source="auth-detail-lb" target="auth-find-account">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="auth-detail-user-query" value="По логину" style="noEdgeStyle=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#6D28D9;fontColor=#243047;fontSize=12;labelBackgroundColor=#FFFFFF;exitX=0.5;exitY=1;entryX=0.405;entryY=0;" parent="1" edge="1" source="auth-find-account" target="auth-db">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="auth-detail-password" value="" style="noEdgeStyle=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#475569;fontColor=#243047;fontSize=12;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" parent="1" edge="1" source="auth-find-account" target="auth-compare">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="auth-detail-stored-hash" value="Хэш" style="noEdgeStyle=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#6D28D9;fontColor=#243047;fontSize=12;labelBackgroundColor=#FFFFFF;exitX=0.93;exitY=0.16;entryX=0;entryY=0.83;" parent="1" edge="1" source="auth-db" target="auth-compare">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="auth-detail-pass" value="Совпали" style="noEdgeStyle=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#15803D;fontColor=#243047;fontSize=12;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" parent="1" edge="1" source="auth-compare" target="auth-issue">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="auth-detail-fail" value="Не совпали" style="noEdgeStyle=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#BE123C;fontColor=#243047;fontSize=12;labelBackgroundColor=#FFFFFF;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" parent="1" edge="1" source="auth-compare" target="auth-deny">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+        <mxCell id="auth-detail-response" value="" style="noEdgeStyle=1;html=1;endArrow=block;endFill=1;strokeWidth=1.5;strokeColor=#2563EB;fontColor=#243047;fontSize=12;labelBackgroundColor=#FFFFFF;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" parent="1" edge="1" source="auth-issue" target="auth-detail-client">
+          <mxGeometry as="geometry" relative="1" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

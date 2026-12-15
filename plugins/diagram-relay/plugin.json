@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "diagram-relay",
+  "version": "0.1.0",
+  "description": "Open a live preview of one draw.io file and update it from the conversation."
+}

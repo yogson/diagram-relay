@@ -1,0 +1,148 @@
+"""Show changes to one local draw.io document in a persistent browser tab."""
+import argparse
+import hashlib
+import json
+import os
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+ASSETS = Path(__file__).parent
+POLL_SECONDS = 0.075
+HEARTBEAT_SECONDS = 10
+MAX_BYTES = 16 * 1024 * 1024
+
+
+def fingerprint(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def read_snapshot(path):
+    """Use one descriptor for contents and timestamps, including during atomic saves."""
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        raw = stream.read(MAX_BYTES + 1)
+        after = os.fstat(stream.fileno())
+    if fingerprint(before) != fingerprint(after):
+        raise ValueError("File is being written")
+    if len(raw) > MAX_BYTES:
+        raise ValueError("Diagram exceeds 16 MiB")
+    xml = raw.decode("utf-8-sig")
+    if "<!DOCTYPE" in xml:
+        raise ValueError("Unsupported XML declaration")
+    root = ET.fromstring(xml)
+    if root.tag == "mxfile":
+        pages = root.findall("diagram")
+        if not pages:
+            raise ValueError("Missing diagram pages")
+        for page in pages:
+            if page.find("mxGraphModel/root") is None and not (page.text or "").strip():
+                raise ValueError("Incomplete page")
+    elif root.tag != "mxGraphModel" or root.find("root") is None:
+        raise ValueError("Expected draw.io XML")
+    return {
+        "xml": xml,
+        "name": path.name,
+        "version": hashlib.sha256(raw).hexdigest(),
+        "modified": after.st_mtime_ns // 1_000_000,
+    }
+
+
+def events(path):
+    """Publish only changed versions. Recheck invalid files and recover on the next save."""
+    previous = None
+    last_sent = time.monotonic()
+    invalid = False
+    while True:
+        try:
+            current = fingerprint(path.stat())
+            if current != previous:
+                snapshot = read_snapshot(path)
+                previous = current
+                invalid = False
+                last_sent = time.monotonic()
+                yield "diagram", snapshot
+        except (OSError, ValueError, ET.ParseError):
+            previous = None
+            if not invalid:
+                invalid = True
+                yield "invalid", {}
+        if time.monotonic() - last_sent >= HEARTBEAT_SECONDS:
+            yield "ping", {}
+            last_sent = time.monotonic()
+        time.sleep(POLL_SECONDS)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        origin = "http://" + self.server.authority
+        if self.headers.get("Host") != self.server.authority:
+            return self.send_error(403)
+        if self.headers.get("Origin", origin) != origin:
+            return self.send_error(403)
+        if self.path == "/":
+            data = (ASSETS / "viewer.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; script-src 'unsafe-inline'; "
+                             "style-src 'unsafe-inline'; connect-src 'self'; "
+                             "frame-src https://embed.diagrams.net; frame-ancestors 'none'")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path == "/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            try:
+                self.wfile.write(b"retry: 1000\n\n")
+                for event, payload in events(self.server.diagram):
+                    data = json.dumps(payload, ensure_ascii=False)
+                    self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode())
+                    self.wfile.flush()
+            except (ConnectionError, TimeoutError):
+                return
+        else:
+            self.send_error(404)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("diagram", type=Path, help="Local UTF-8 draw.io XML file")
+    parser.add_argument("--port", type=int, default=8766, help="Loopback port (0 selects a free port)")
+    parser.add_argument("--open", action="store_true", help="Open the viewer in the default browser")
+    args = parser.parse_args()
+    path = args.diagram.expanduser().resolve()
+    if not path.is_file():
+        parser.error(f"Cannot find a file at {path}")
+    if not 0 <= args.port <= 65535:
+        parser.error("Choose a port between 0 and 65535")
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError as exc:
+        parser.error(f"{exc}. Try --port 0 to use an available port.")
+    with server:
+        server.diagram = path
+        server.authority = f"127.0.0.1:{server.server_port}"
+        url = f"http://{server.authority}/"
+        print(url, flush=True)
+        print(f"Watching {path}. Press Ctrl+C to stop.", flush=True)
+        if args.open:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

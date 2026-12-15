@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Diagram Relay</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; height: 100dvh; display: grid; grid-template-rows: auto minmax(0,1fr);
+    color: #172937; background: white; font: 14px/1.35 system-ui,sans-serif }
+  header { display: flex; align-items: center; flex-wrap: wrap; padding: 8px 18px;
+    gap: 8px 18px; border-bottom: 1px solid #dfe5eb; min-height: 56px }
+  strong { display: flex; align-items: center; gap: 9px; letter-spacing: -.3px }
+  strong::before { content: ""; width: 18px; height: 18px; border-radius: 6px;
+    background: linear-gradient(135deg,#127d72 43%,transparent 44% 56%,#173b57 57%) }
+  #name { color: #506374; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1 1 140px }
+  output { display: flex; align-items: center; gap: 8px; color: #456; font-size: 13px;
+    font-variant-numeric: tabular-nums }
+  output::before { content: ""; background: #d79418; width: 8px; height: 8px; border-radius: 50% }
+  output[data-state="ok"]::before { background: #129575 }
+  button { font: inherit; background: #f5f8fa; color: inherit; border: 1px solid #d9e1e6;
+    padding: 7px 12px; border-radius: 8px; cursor: pointer }
+  button:hover { background: #e7eef3 }
+  button:disabled { opacity: .5; cursor: default }
+  iframe { border: none; width: 100%; height: 100%; min-height: 0 }
+</style>
+<header>
+  <strong>Diagram Relay</strong>
+  <span id="name"></span>
+  <output aria-live="polite"></output>
+  <button id="fit" disabled>Fit</button>
+  <button id="retry" hidden>Retry</button>
+</header>
+<iframe title="draw.io" referrerpolicy="no-referrer"></iframe>
+<script>
+  const ru = navigator.language.startsWith("ru")
+  const local = (english, russian) => ru ? russian : english
+  document.documentElement.lang = ru ? "ru" : "en"
+  const frame = document.querySelector("iframe")
+  const statusBox = document.querySelector("output")
+  const fileLabel = document.getElementById("name")
+  const fit = document.getElementById("fit")
+  const retry = document.getElementById("retry")
+  fit.textContent = local("Fit", "Вписать")
+  retry.textContent = local("Retry", "Повторить")
+  const origin = "https://embed.diagrams.net"
+  let connected = false
+  let invalid = false
+  let ready = false
+  let failed = false
+  let latest = null
+  let pending = null
+  let shown = null
+  let latency = ""
+  let watchdog
+
+  function status() {
+    let text
+    statusBox.dataset.state = "wait"
+    retry.hidden = !failed
+    fit.disabled = !shown || !ready
+    if (!connected) text = local("Connecting to file…", "Подключение к файлу…")
+    else if (invalid) text = local("Waiting for valid XML", "Жду корректный XML")
+    else if (failed) text = local("Preview unavailable", "Просмотр недоступен")
+    else if (!ready) text = local("Loading draw.io…", "Загрузка draw.io…")
+    else if (pending || !shown) text = local("Updating…", "Обновление…")
+    else {
+      text = local("Live", "На связи") + latency
+      statusBox.dataset.state = "ok"
+    }
+    statusBox.textContent = text
+  }
+
+  function send(message) {
+    frame.contentWindow.postMessage(JSON.stringify(message), origin)
+  }
+
+  function fail() {
+    clearTimeout(watchdog)
+    failed = true
+    pending = null
+    status()
+  }
+
+  function update() {
+    if (ready && latest && !pending && !failed && latest.version !== shown) {
+      pending = latest
+      if (shown) send({action: "merge", xml: pending.xml})
+      else send({action: "load", xml: pending.xml, readOnly: true})
+      watchdog = setTimeout(fail, 15000)
+    }
+    status()
+  }
+
+  function startViewer() {
+    ready = false
+    failed = false
+    shown = null
+    pending = null
+    latency = ""
+    clearTimeout(watchdog)
+    watchdog = setTimeout(fail, 30000)
+    frame.src = origin + "/?proto=json&embed=1&chrome=0&grid=0&border=28&noSaveBtn=1&saveAndExit=0&noExitBtn=1"
+    status()
+  }
+
+  window.addEventListener("message", event => {
+    if (event.origin !== origin || event.source !== frame.contentWindow) return
+    let message
+    try { message = typeof event.data === "string" ? JSON.parse(event.data) : event.data }
+    catch { return }
+    if (!message) return
+    if (message.event === "init") {
+      clearTimeout(watchdog)
+      ready = true
+      failed = false
+      pending = null
+      shown = null
+      update()
+    } else if (message.error && pending) {
+      fail()
+    } else if (pending && message.event === (shown ? "merge" : "load")) {
+      clearTimeout(watchdog)
+      if (shown) {
+        const elapsed = Math.max(0, Date.now() - pending.modified)
+        latency = " · " + elapsed + local(" ms", " мс")
+      }
+      if (!shown) send({action: "fit", border: 28, maxScale: 1.4})
+      shown = pending.version
+      pending = null
+      update()
+    }
+  })
+
+  const stream = new EventSource("/events")
+  stream.onopen = () => { connected = true; status() }
+  stream.onerror = () => { connected = false; status() }
+  stream.addEventListener("invalid", () => { invalid = true; status() })
+  stream.addEventListener("diagram", event => {
+    latest = JSON.parse(event.data)
+    fileLabel.textContent = latest.name
+    document.title = latest.name + " · Diagram Relay"
+    invalid = false
+    if (failed && ready) startViewer()
+    else update()
+  })
+  fit.onclick = () => send({action: "fit", border: 28, maxScale: 1.4})
+  retry.onclick = startViewer
+  startViewer()
+</script>
+</html>
