@@ -60,6 +60,7 @@
   let saveError = null
   let saveTimer
   let ownRevisions = []
+  let deferred = null
 
   function status() {
     let text
@@ -91,10 +92,43 @@
     frame.contentWindow.postMessage(JSON.stringify(message), origin)
   }
 
+  function canonical(xml) {
+    // Compare diagram content, not serialization: attribute order, view settings and number format vary.
+    const doc = new DOMParser().parseFromString(xml, "application/xml")
+    if (doc.getElementsByTagName("parsererror").length) return null
+    const top = doc.documentElement
+    const pages = top.tagName === "mxfile"
+      ? [...top.children].filter(element => element.tagName === "diagram") : [top]
+    const node = element => [
+      element.tagName,
+      [...element.attributes]
+        .map(({name, value}) => [name, /^-?\d+(\.\d+)?$/.test(value) ? String(Number(value)) : value])
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+      [...element.children].map(node)
+    ]
+    return JSON.stringify(pages.map(page => {
+      const model = page.tagName === "mxGraphModel" ? page : page.querySelector(":scope > mxGraphModel")
+      const root = model?.querySelector(":scope > root")
+      return root ? node(root) : page.textContent.trim()
+    }))
+  }
+
+  function keepDeferred(merged) {
+    // An edit made while a merge was in flight arrives as an autosave we could not apply yet.
+    const xml = deferred
+    deferred = null
+    if (xml !== null && merged && canonical(xml) !== canonical(merged.xml)) {
+      draft = xml
+      scheduleSave()
+    }
+  }
+
   function fail() {
     clearTimeout(watchdog)
+    const merged = pending
     failed = true
     pending = null
+    keepDeferred(merged)
     status()
   }
 
@@ -156,6 +190,7 @@
     failed = false
     shown = null
     pending = null
+    deferred = null
     latency = ""
     clearTimeout(watchdog)
     watchdog = setTimeout(fail, 30000)
@@ -175,11 +210,16 @@
       failed = false
       pending = null
       shown = null
+      deferred = null
       update()
-    } else if (message.event === "autosave" && shown && !pending && !failed && typeof message.xml === "string") {
+    } else if (message.event === "autosave" && shown && typeof message.xml === "string") {
       // draw.io also emits autosave while applying a merge, before its acknowledgement.
-      draft = message.xml
-      scheduleSave()
+      // Keep the last one and decide after the merge whether it holds a user edit.
+      if (pending) deferred = message.xml
+      else {
+        draft = message.xml
+        scheduleSave()
+      }
     } else if (message.error && pending) {
       fail()
     } else if (pending && message.event === (shown ? "merge" : "load")) {
@@ -189,8 +229,10 @@
         latency = " · " + elapsed + local(" ms", " мс")
       }
       if (!shown) send({action: "fit", border: 28, maxScale: 1.4})
-      shown = pending.version
+      const merged = pending
+      shown = merged.version
       pending = null
+      keepDeferred(merged)
       update()
     }
   })
@@ -210,7 +252,8 @@
     fileLabel.textContent = latest.name
     document.title = latest.name + " · Diagram Relay"
     invalid = false
-    if (failed && ready && !shown) startViewer()
+    // With no unsaved draft, reloading the editor is safe and recovers from a failed merge.
+    if (failed && !draft) startViewer()
     else update()
   })
   fit.onclick = () => send({action: "fit", border: 28, maxScale: 1.4})

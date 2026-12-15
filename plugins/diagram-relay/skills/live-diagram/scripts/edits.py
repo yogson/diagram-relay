@@ -500,7 +500,11 @@ def replace_diagram(path, data, revision):
     validate_diagram(data.decode("utf-8-sig"))
     proposed = hashlib.sha256(data).hexdigest()
     with file_lock(path):
-        snapshot = read_snapshot(path)
+        try:
+            snapshot = read_snapshot(path)
+        except (ValueError, ET.ParseError) as error:
+            # Another writer may be mid-save: let the editor retry instead of giving up.
+            raise EditError(f"The file is not readable yet: {error}", "busy") from error
         if snapshot["version"] == proposed:
             return {"revision": proposed}
         require_revision(snapshot, revision)

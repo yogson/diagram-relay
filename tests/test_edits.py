@@ -138,5 +138,13 @@ class EditTests(unittest.TestCase):
         self.assertEqual(saved, edits.replace_diagram(self.file, draft, applied["revision"]))
 
 
+    def test_xml_replace_retries_while_the_file_is_unreadable(self):
+        before = self.cli("inspect")
+        self.file.write_bytes(b"<mxfile><diagram")
+        with self.assertRaises(edits.EditError) as error:
+            edits.replace_diagram(self.file, self.original, before["revision"])
+        self.assertEqual(error.exception.code, "busy")
+        self.assertEqual(self.file.read_bytes(), b"<mxfile><diagram")
+
 if __name__ == "__main__":
     unittest.main()
