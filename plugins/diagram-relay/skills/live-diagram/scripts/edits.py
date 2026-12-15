@@ -18,7 +18,7 @@ from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 import zlib
 
-from relay import MAX_BYTES, read_snapshot
+from relay import MAX_BYTES, read_snapshot, validate_diagram
 
 ROOT_PAGE = "main"
 GAP = 32
@@ -471,14 +471,12 @@ def file_lock(path):
 
 def require_revision(snapshot, revision):
     if snapshot["version"] != revision:
-        raise EditError("File changed after inspect", "conflict", revision=snapshot["version"])
+        raise EditError("File changed since the edit began", "conflict", revision=snapshot["version"])
 
 
-def atomic_save(path, document, revision):
-    data = ET.tostring(document.root, encoding="utf-8", xml_declaration=True)
+def atomic_save(path, data, revision):
     if len(data) > MAX_BYTES:
         raise EditError("Result exceeds the viewer's 16 MiB limit")
-    ET.fromstring(data)
     name = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".diagram-relay-", delete=False) as out:
@@ -493,6 +491,24 @@ def atomic_save(path, document, revision):
     finally:
         if name is not None:
             name.unlink(missing_ok=True)
+
+
+def replace_diagram(path, data, revision):
+    """Commit a complete diagram from the editor or CLI against its original revision."""
+    if len(data) > MAX_BYTES:
+        raise EditError("Result exceeds the viewer's 16 MiB limit")
+    validate_diagram(data.decode("utf-8-sig"))
+    proposed = hashlib.sha256(data).hexdigest()
+    with file_lock(path):
+        try:
+            snapshot = read_snapshot(path)
+        except (ValueError, ET.ParseError) as error:
+            # Another writer may be mid-save: let the editor retry instead of giving up.
+            raise EditError(f"The file is not readable yet: {error}", "busy") from error
+        if snapshot["version"] == proposed:
+            return {"revision": proposed}
+        require_revision(snapshot, revision)
+        return {"revision": atomic_save(path, data, revision)}
 
 
 def inspect(path, page_id=None, match=None, geometry=False, style=False):
@@ -532,7 +548,9 @@ def apply(path, request):
         if changes:
             page.check_references()
             page.save_model()
-            revision = atomic_save(path, document, revision)
+            data = ET.tostring(document.root, encoding="utf-8", xml_declaration=True)
+            ET.fromstring(data)
+            revision = atomic_save(path, data, revision)
         return {"revision": revision, "page": page_id, "changes": changes}
 
 
@@ -547,13 +565,18 @@ def main(argv=None):
     read.add_argument("--style", action="store_true", help="Include draw.io styles")
     write = commands.add_parser("apply", help="Apply a JSON batch read from stdin")
     write.add_argument("diagram", type=Path)
+    replace = commands.add_parser("replace", help="Replace the file with draw.io XML read from stdin")
+    replace.add_argument("diagram", type=Path)
+    replace.add_argument("--revision", required=True, help="Revision from inspect before editing")
     args = parser.parse_args(argv)
     try:
         path = args.diagram.expanduser().resolve(strict=True)
         if args.command == "inspect":
             result = inspect(path, args.page, args.match, args.geometry, args.style)
-        else:
+        elif args.command == "apply":
             result = apply(path, json.load(sys.stdin))
+        else:
+            result = replace_diagram(path, sys.stdin.buffer.read(MAX_BYTES + 1), args.revision)
     except (OSError, ValueError, ET.ParseError) as error:
         code = getattr(error, "code", "input_error")
         details = getattr(error, "details", {})

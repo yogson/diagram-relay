@@ -43,6 +43,16 @@ Node kinds are `client`, `service`, `database`, `cache`, and `queue`. New nodes 
 
 Labels are plain text. When one replaces an HTML label, its markup is reset. A removal with connected edges or child cells requires removing those cells explicitly or specifying `"cascade": true`. Inspect the affected cells first if you need to keep some of them.
 
-Separate CLI writers are serialised per file. A `conflict` means the file changed since the requested revision. Inspect again before retrying. External editors do not share the CLI lock, so avoid saving from two different applications at the same time. Read and rename work on grouped and wrapped nodes. Relative placement and moving currently operate on drawing layers.
+CLI writes and browser autosave share a per-file lock. A `conflict` means the file changed since the requested revision. Inspect again before retrying. Other applications can write without taking the lock. Read and rename work on grouped and wrapped nodes. Relative placement and moving currently operate on drawing layers.
 
 Compressed pages are supported. Editing one writes that page as XML and preserves the other page contents. The existing viewer keeps watching the same file.
+
+## Replace the diagram XML
+
+Copy the revision from `inspect` before editing the XML. Pass the complete updated document on stdin.
+
+```sh
+python3 relay.py replace examples/service.drawio --revision "$revision" < updated.drawio
+```
+
+The command checks the revision and writes the document atomically. It returns the resulting revision as JSON.

@@ -27,6 +27,7 @@
   <strong>Diagram Relay</strong>
   <span id="name"></span>
   <output aria-live="polite"></output>
+  <button id="download" hidden>Download draft</button>
   <button id="fit" disabled>Fit</button>
   <button id="retry" hidden>Retry</button>
 </header>
@@ -40,6 +41,8 @@
   const fileLabel = document.getElementById("name")
   const fit = document.getElementById("fit")
   const retry = document.getElementById("retry")
+  const download = document.getElementById("download")
+  download.textContent = local("Download draft", "Скачать черновик")
   fit.textContent = local("Fit", "Вписать")
   retry.textContent = local("Retry", "Повторить")
   const origin = "https://embed.diagrams.net"
@@ -52,17 +55,32 @@
   let shown = null
   let latency = ""
   let watchdog
+  let draft = null
+  let saving = false
+  let saveError = null
+  let saveTimer
+  let ownRevisions = []
+  let deferred = null
 
   function status() {
     let text
     statusBox.dataset.state = "wait"
-    retry.hidden = !failed
+    retry.hidden = !failed && !saveError
+    retry.textContent = saveError === "conflict"
+      ? local("Reload file", "Загрузить файл заново") : local("Retry", "Повторить")
+    download.hidden = !draft || (!saveError && connected)
     fit.disabled = !shown || !ready
-    if (!connected) text = local("Connecting to file…", "Подключение к файлу…")
+    frame.inert = !!pending
+    if (saveError === "conflict") text = local(
+      "File changed on disk · draft not saved", "Файл изменился на диске · черновик не сохранён")
+    else if (saveError) text = local("Autosave failed · draft not saved", "Ошибка автосохранения · черновик не сохранён")
+    else if (!connected) text = draft ? local("Offline · draft not saved", "Нет связи · черновик не сохранён")
+      : local("Connecting to file…", "Подключение к файлу…")
     else if (invalid) text = local("Waiting for valid XML", "Жду корректный XML")
-    else if (failed) text = local("Preview unavailable", "Просмотр недоступен")
+    else if (failed) text = local("Editor update failed", "Не удалось обновить редактор")
     else if (!ready) text = local("Loading draw.io…", "Загрузка draw.io…")
     else if (pending || !shown) text = local("Updating…", "Обновление…")
+    else if (draft) text = local("Saving…", "Сохраняю…")
     else {
       text = local("Live", "На связи") + latency
       statusBox.dataset.state = "ok"
@@ -74,21 +92,97 @@
     frame.contentWindow.postMessage(JSON.stringify(message), origin)
   }
 
+  function canonical(xml) {
+    // Compare diagram content, not serialization: attribute order, view settings and number format vary.
+    const doc = new DOMParser().parseFromString(xml, "application/xml")
+    if (doc.getElementsByTagName("parsererror").length) return null
+    const top = doc.documentElement
+    const pages = top.tagName === "mxfile"
+      ? [...top.children].filter(element => element.tagName === "diagram") : [top]
+    const node = element => [
+      element.tagName,
+      [...element.attributes]
+        .map(({name, value}) => [name, /^-?\d+(\.\d+)?$/.test(value) ? String(Number(value)) : value])
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+      [...element.children].map(node)
+    ]
+    return JSON.stringify(pages.map(page => {
+      const model = page.tagName === "mxGraphModel" ? page : page.querySelector(":scope > mxGraphModel")
+      const root = model?.querySelector(":scope > root")
+      return root ? node(root) : page.textContent.trim()
+    }))
+  }
+
+  function keepDeferred(merged) {
+    // An edit made while a merge was in flight arrives as an autosave we could not apply yet.
+    const xml = deferred
+    deferred = null
+    if (xml !== null && merged && canonical(xml) !== canonical(merged.xml)) {
+      draft = xml
+      scheduleSave()
+    }
+  }
+
   function fail() {
     clearTimeout(watchdog)
+    const merged = pending
     failed = true
     pending = null
+    keepDeferred(merged)
     status()
   }
 
   function update() {
-    if (ready && latest && !pending && !failed && latest.version !== shown) {
+    if (ready && latest && !pending && !failed && !draft && latest.version !== shown) {
       pending = latest
       if (shown) send({action: "merge", xml: pending.xml})
-      else send({action: "load", xml: pending.xml, readOnly: true})
+      else send({action: "load", xml: pending.xml, readOnly: false, autosave: 1})
       watchdog = setTimeout(fail, 15000)
     }
     status()
+  }
+
+  function scheduleSave(delay = 120) {
+    clearTimeout(saveTimer)
+    if (connected && draft && !saving && !saveError) saveTimer = setTimeout(saveDraft, delay)
+    status()
+  }
+
+  async function saveDraft() {
+    if (!connected || !draft || saving || saveError) return
+    const xml = draft
+    const base = shown
+    saving = true
+    let delay
+    try {
+      const response = await fetch("/save", {
+        method: "POST",
+        headers: {"Content-Type": "application/xml", "If-Match": '"' + base + '"'},
+        body: xml
+      })
+      if (response.status === 409) {
+        delay = 250
+      } else if (response.status === 412) {
+        saveError = "conflict"
+      } else if (!response.ok) {
+        saveError = "failed"
+      } else {
+        const {revision} = await response.json()
+        if (latest?.version !== revision && revision !== base) {
+          // The SSE echo may arrive after the HTTP response or after another save.
+          ownRevisions = [...ownRevisions.slice(-15), revision]
+        }
+        if (latest?.version === base || latest?.version === revision) latest = null
+        shown = revision
+        if (draft === xml) draft = null
+      }
+    } catch {
+      saveError = "failed"
+    } finally {
+      saving = false
+      if (draft) scheduleSave(delay)
+      else update()
+    }
   }
 
   function startViewer() {
@@ -96,10 +190,11 @@
     failed = false
     shown = null
     pending = null
+    deferred = null
     latency = ""
     clearTimeout(watchdog)
     watchdog = setTimeout(fail, 30000)
-    frame.src = origin + "/?proto=json&embed=1&chrome=0&grid=0&border=28&noSaveBtn=1&saveAndExit=0&noExitBtn=1"
+    frame.src = origin + "/?proto=json&embed=1&libraries=1&noSaveBtn=1&saveAndExit=0&noExitBtn=1"
     status()
   }
 
@@ -115,7 +210,16 @@
       failed = false
       pending = null
       shown = null
+      deferred = null
       update()
+    } else if (message.event === "autosave" && shown && typeof message.xml === "string") {
+      // draw.io also emits autosave while applying a merge, before its acknowledgement.
+      // Keep the last one and decide after the merge whether it holds a user edit.
+      if (pending) deferred = message.xml
+      else {
+        draft = message.xml
+        scheduleSave()
+      }
     } else if (message.error && pending) {
       fail()
     } else if (pending && message.event === (shown ? "merge" : "load")) {
@@ -125,26 +229,59 @@
         latency = " · " + elapsed + local(" ms", " мс")
       }
       if (!shown) send({action: "fit", border: 28, maxScale: 1.4})
-      shown = pending.version
+      const merged = pending
+      shown = merged.version
       pending = null
+      keepDeferred(merged)
       update()
     }
   })
 
   const stream = new EventSource("/events")
-  stream.onopen = () => { connected = true; status() }
+  stream.onopen = () => { connected = true; scheduleSave() }
   stream.onerror = () => { connected = false; status() }
   stream.addEventListener("invalid", () => { invalid = true; status() })
   stream.addEventListener("diagram", event => {
-    latest = JSON.parse(event.data)
+    const snapshot = JSON.parse(event.data)
+    const ownIndex = ownRevisions.indexOf(snapshot.version)
+    if (ownIndex !== -1) {
+      ownRevisions = ownRevisions.slice(ownIndex + 1)
+      return
+    }
+    latest = snapshot
     fileLabel.textContent = latest.name
     document.title = latest.name + " · Diagram Relay"
     invalid = false
-    if (failed && ready) startViewer()
+    // With no unsaved draft, reloading the editor is safe and recovers from a failed merge.
+    if (failed && !draft) startViewer()
     else update()
   })
   fit.onclick = () => send({action: "fit", border: 28, maxScale: 1.4})
-  retry.onclick = startViewer
+  download.onclick = () => {
+    if (!draft) return
+    const link = document.createElement("a")
+    link.href = URL.createObjectURL(new Blob([draft], {type: "application/xml"}))
+    link.download = fileLabel.textContent.replace(/\.drawio$/i, "") + ".draft.drawio"
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+  }
+  retry.onclick = () => {
+    if (saveError === "failed") {
+      saveError = null
+      scheduleSave(0)
+    } else if (!draft || window.confirm(local(
+      "Discard the unsaved draft and reload from disk?",
+      "Удалить несохранённый черновик и загрузить файл с диска?"))) {
+      draft = null
+      window.location.reload()
+    }
+  }
+  window.addEventListener("beforeunload", event => {
+    if (draft) {
+      event.preventDefault()
+      event.returnValue = ""
+    }
+  })
   startViewer()
 </script>
 </html>

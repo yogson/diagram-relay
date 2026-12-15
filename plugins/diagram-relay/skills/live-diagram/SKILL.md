@@ -1,11 +1,11 @@
 ---
 name: live-diagram
-description: Use Diagram Relay when the user asks for Diagram Relay, a live diagram, or live edits to a draw.io architecture or flow diagram. Start the bundled viewer and keep one file and one auto-updating tab across turns.
+description: Use Diagram Relay when the user asks for Diagram Relay, a live diagram, or live edits to a draw.io architecture or flow diagram. Start the bundled relay and keep one file and one auto-updating editor tab across turns.
 ---
 
 # Live diagram
 
-Keep a single editable .drawio file as the source for the conversation. The viewer is read-only. Each saved change appears in the same tab.
+Keep a single editable .drawio file as the source for the conversation. Each file change appears in the same draw.io editor tab. The editor autosaves manual changes to that file. If the file changed during an edit, the editor keeps the unsaved draft for download.
 
 ## Start a session
 
@@ -30,7 +30,7 @@ Plan the reading direction and positions before writing XML. Give different role
 
 For a new file, write a complete UTF-8 draw.io document with stable page and cell IDs before opening the viewer.
 
-For an existing file, read the current XML and edit only the requested area. Keep page and cell IDs for surviving elements and preserve unrelated pages, styles and geometry. If the affected page is compressed, decode its model before editing and save that page as XML inside the existing document. Check that the resulting XML parses and new edges reference the intended cells. Save the finished change in one write using an atomic replacement so the viewer receives one update.
+For an existing file, capture its current revision with `inspect` before reading and editing the XML. Keep page and cell IDs for surviving elements and preserve unrelated pages, styles and geometry. If the affected page is compressed, decode its model before editing and save that page as XML inside the existing document. Check new edges reference the intended cells. Write the new XML to a temporary file and run `python3 "<absolute skill directory>/scripts/relay.py" replace design.drawio --revision REVISION < updated.drawio`. The command checks the revision and replaces the file atomically. If the file changed, read it again and reapply the requested change.
 
 ## Edit with JSON
 

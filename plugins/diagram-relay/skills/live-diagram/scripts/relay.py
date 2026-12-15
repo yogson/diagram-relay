@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import webbrowser
@@ -31,6 +32,16 @@ def read_snapshot(path):
     if len(raw) > MAX_BYTES:
         raise ValueError("Diagram exceeds 16 MiB")
     xml = raw.decode("utf-8-sig")
+    validate_diagram(xml)
+    return {
+        "xml": xml,
+        "name": path.name,
+        "version": hashlib.sha256(raw).hexdigest(),
+        "modified": after.st_mtime_ns // 1_000_000,
+    }
+
+
+def validate_diagram(xml):
     if "<!DOCTYPE" in xml:
         raise ValueError("Unsupported XML declaration")
     root = ET.fromstring(xml)
@@ -43,12 +54,6 @@ def read_snapshot(path):
                 raise ValueError("Incomplete page")
     elif root.tag != "mxGraphModel" or root.find("root") is None:
         raise ValueError("Expected draw.io XML")
-    return {
-        "xml": xml,
-        "name": path.name,
-        "version": hashlib.sha256(raw).hexdigest(),
-        "modified": after.st_mtime_ns // 1_000_000,
-    }
 
 
 def events(path):
@@ -77,6 +82,46 @@ def events(path):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        from edits import EditError, replace_diagram
+
+        if self.path != "/save":
+            return self.send_error(404)
+        if (self.headers.get("Host") != self.server.authority
+                or self.headers.get("Origin") != "http://" + self.server.authority):
+            return self.send_error(403)
+        if self.headers.get_content_type() != "application/xml":
+            return self.send_error(415)
+        revision = self.headers.get("If-Match", "")
+        if re.fullmatch(r'"[0-9a-f]{64}"', revision) is None:
+            return self.send_error(428)
+        length = self.headers.get("Content-Length", "")
+        if re.fullmatch(r"[0-9]{1,8}", length) is None or not 0 < int(length) <= MAX_BYTES:
+            return self.send_error(413)
+        try:
+            self.connection.settimeout(10)
+            data = self.rfile.read(int(length))
+            if len(data) != int(length):
+                return self.send_error(400)
+            result = replace_diagram(self.server.diagram, data, revision[1:-1])
+        except EditError as error:
+            status = {"conflict": 412, "busy": 409}.get(error.code, 400)
+            self.send_error(status)
+        except (ValueError, ET.ParseError):
+            self.send_error(400)
+        except TimeoutError:
+            self.send_error(408)
+        except OSError:
+            self.send_error(500)
+        else:
+            body = json.dumps(result).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
     def do_GET(self):
         origin = "http://" + self.server.authority
         if self.headers.get("Host") != self.server.authority:
@@ -119,11 +164,11 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Use 'relay.py inspect --help' or 'relay.py apply --help' for JSON edits.",
+        epilog="Use 'relay.py inspect --help', 'relay.py apply --help' or 'relay.py replace --help' for file edits.",
     )
     parser.add_argument("diagram", type=Path, help="Local UTF-8 draw.io XML file")
     parser.add_argument("--port", type=int, default=8766, help="Loopback port (0 selects a free port)")
-    parser.add_argument("--open", action="store_true", help="Open the viewer in the default browser")
+    parser.add_argument("--open", action="store_true", help="Open the draw.io editor in the default browser")
     args = parser.parse_args()
     path = args.diagram.expanduser().resolve()
     if not path.is_file():
@@ -149,7 +194,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in {"inspect", "apply"}:
+    if len(sys.argv) > 1 and sys.argv[1] in {"inspect", "apply", "replace"}:
         from edits import main as edit_main
         sys.exit(edit_main(sys.argv[1:]))
     main()
