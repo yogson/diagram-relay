@@ -22,22 +22,21 @@ To present your own document, run `python3 relay.py path/to/design.drawio --open
 
 The optional [Codex plugin](plugins/diagram-relay) bundles the live-diagram skill and the same server. It teaches Codex to keep editing a single file across turns. Codex interprets the request, so the relay itself needs no model credentials.
 
-Install with a Codex CLI that supports plugins:
+Install the preview from PR #1 with one line in a terminal:
 
 ```sh
-codex plugin marketplace add yogson/diagram-relay
-codex plugin add diagram-relay@diagram-relay-local
+codex plugin marketplace add yogson/diagram-relay --ref feat/json-diagram-edits && codex plugin add diagram-relay@diagram-relay-local
 ```
 
-Start a new chat in a local workspace. Try these requests in sequence:
+Open a new local Codex chat and describe the diagram:
 
-> Use Diagram Relay to draw a client, a load balancer and three workers in design.drawio. Show it live.
+> Use Diagram Relay to draw a load balancer, three workers, PostgreSQL and Redis. Show it live.
 
-> Give the workers a shared Postgres database and Redis cache.
+In the same chat, say “Add a queue below the second worker.” The skill handles the file, the server and the edit commands. See the [Codex plugin guide](https://developers.openai.com/codex/plugins/build).
 
-> Add an authentication service next to the load balancer. Send login requests to it. Route requests with a token directly from the load balancer to one worker.
+## Edit with compact commands
 
-For local development, use `codex plugin marketplace add .` from the checkout instead of the GitHub marketplace command. See the [Codex plugin guide](https://developers.openai.com/codex/plugins/build).
+Ask Codex for a change in plain language. The plugin reads a compact graph summary and sends a batch of operations to the local file. You can use the [same JSON commands](CLI.md) from the terminal.
 
 ## What happens on save
 
@@ -49,7 +48,7 @@ For local development, use `codex plugin marketplace add .` from the checkout in
 
 The server binds to IPv4 loopback and serves one chosen file in read-only mode. Other processes on that machine can read the local stream. The page loads code from `https://embed.diagrams.net` and passes the diagram XML into that hosted frame using `postMessage`. Use a file you are comfortable viewing with that service. Changes flow from the file to the viewer. Save edits in the original file.
 
-Use UTF-8 draw.io XML up to 16 MiB. The service checks the outer document structure. The embedded viewer handles compressed page payloads. For agent edits prefer uncompressed XML. Keep stable IDs, and use **Fit** after expanding a diagram beyond its original bounds. If the hosted viewer fails to load, check connectivity and choose **Retry**.
+Use UTF-8 draw.io XML up to 16 MiB. The service checks the outer document structure. The embedded viewer handles compressed page payloads. The edit commands can read compressed pages and save the changed page as plain XML. Keep stable IDs, and use **Fit** after expanding a diagram beyond its original bounds. If the hosted viewer fails to load, check connectivity and choose **Retry**.
 
 ## Development
 

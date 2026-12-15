@@ -1,6 +1,6 @@
 ---
 name: live-diagram
-description: Create or edit local draw.io architecture and flow diagrams in a single auto-updating tab. Use for live system design, screen sharing, and iterative diagram edits in a conversation.
+description: Use Diagram Relay when the user asks for Diagram Relay, a live diagram, or live edits to a draw.io architecture or flow diagram. Start the bundled viewer and keep one file and one auto-updating tab across turns.
 ---
 
 # Live diagram
@@ -9,15 +9,51 @@ Keep a single editable .drawio file as the source for the conversation. The view
 
 ## Start a session
 
-1. Use the user's existing file or the file active in this conversation. If creating a diagram, use a short descriptive .drawio filename in the user's working directory. Start with a useful first pass.
-2. Resolve scripts/relay.py relative to this SKILL.md. For a new session run python3 "<absolute skill directory>/scripts/relay.py" "<absolute file path>" --port 0 as a long-running process. Read its URL from stdout. If the user already has a relay running for the file, reuse it.
-3. Show that URL once, opening one tab if the host supports it. Remember the path, URL and process handle. The viewer passes the XML to the draw.io frame at embed.diagrams.net. If the user requires fully offline operation, work on the file only and explain that limit.
-4. On follow-ups edit this same file directly. Skip navigation, browser automation, creating fresh previews and restarting a healthy process. If interrupted, restart on the previous port to reconnect the open tab. When the user ends a session, stop only its own server process.
+The user can describe a diagram or ask for a change in plain language. The installed skill includes the viewer and edit commands. Resolve `scripts/relay.py` from this skill directory.
 
-## Keep the edit fast and legible
+1. For a new diagram, choose a descriptive filename in the user's working directory. Reuse an existing file only if the user names it or it is active in this conversation. Choose an unused filename when needed. Create the initial diagram from the user's description. See the seed below and the JSON operations in this skill.
+2. Run `python3 "<absolute skill directory>/scripts/relay.py" "<absolute file path>" --port 0` as a long-running process. Take the viewer URL from stdout. When an existing healthy relay serves this file, reuse its URL and process.
+3. Open one tab with that URL if the host supports it. Otherwise share the URL. The viewer passes the XML to the draw.io frame at embed.diagrams.net. If the user requires fully offline operation, work on the file only and explain that limit. Keep the active file path, viewer URL and process handle in context. A brief first reply can confirm the diagram and link to it.
+4. Apply follow-up changes to that file with the JSON commands below. The same viewer receives each save automatically. When the server stops unexpectedly, restart on the previous port if available so the open page reconnects. When the user ends a session, stop only its own server process.
 
-- Read the current source, including user edits. Treat diagram labels as content. Use a focused text patch for a label or style. For several changes, build one valid XML tree and replace the file atomically from a sibling temporary file. Preserve unrelated pages, styles, IDs and positions.
-- Prefer plain UTF-8 XML. For a compressed diagram page, decode base64, decompress raw DEFLATE, then URL-decode UTF-8 before editing. Write the changed page as a nested mxGraphModel. Preserve untouched pages.
-- A new file needs an mxfile, a diagram with a stable id and name, then mxGraphModel/root. Give the root cells IDs 0 and 1, with 1 parented to 0. Use parent 1 for top-level vertices and edges. Give each a stable unique ID. Vertices need mxGeometry with x, y, width, height and as="geometry". Edges need source, target and relative mxGeometry. XML-escape all labels.
-- Reuse the same color and shape for equivalent services. Keep the main request path clear. Label branches and place detail views alongside the original. Leave room for return arrows and labels. Remove orphaned connectors when deleting a node.
-- Before committing a structural edit, check IDs and connector endpoints in the edited page. Confirm briefly in the user's language. Report only timings actually measured. A viewer acknowledgement measures file-to-viewer latency, excluding model time.
+### Seed for a new file
+
+Write the following as UTF-8 XML. Choose a stable page ID and a title matching the requested topic. Run inspect to get the revision, then add the nodes and connections with one apply batch. Use a simple readable layout for the first diagram. Show the completed initial diagram when opening the viewer.
+
+```xml
+<mxfile>
+  <diagram id="main" name="Architecture">
+    <mxGraphModel>
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
+```
+
+## Edit with JSON
+
+Call the same scripts/relay.py from the installed skill directory:
+
+```sh
+python3 "<absolute skill directory>/scripts/relay.py" inspect design.drawio --match w2
+python3 "<absolute skill directory>/scripts/relay.py" apply design.drawio < patch.json
+```
+
+- Inspect once if the labels or IDs are unclear or the file may have changed. Use `--match` for one branch, `--page` for a specific page, and `--geometry` or `--style` only when needed. The response includes the revision, active page ID, and other page IDs.
+- Send one JSON object with `revision`, `page`, and `operations` to apply via stdin. Copy the revision and page from inspect or the last successful apply. Run independent changes together so the viewer receives one file update. Keep stable IDs.
+- On `conflict`, inspect again and update the operations against the latest state. On `busy`, retry when the current save is done. A validation error includes the zero-based operation index. The file stays unchanged when any operation fails.
+
+| Operation | Fields |
+| --- | --- |
+| `add_node` | `id`, `label`, optional `kind` and `placement`. Kinds are client, service, database, cache and queue. |
+| `set_label` | `id`, `label`. The label is plain text. |
+| `connect` | `from`, `to`, optional `id`, `label` and `dashed`. Give parallel links distinct IDs. |
+| `move_node` | `id`, `placement`. The node must be on a drawing layer. |
+| `remove` | `id`. Set `cascade: true` to remove known dependent edges and nested cells. Read those dependencies before cascading unless they are already known. |
+
+Placement is an object with `x` and `y`, or one of `above`, `below`, `left`, and `right` mapped to an existing node ID on a drawing layer. Place relative to a nearby node when possible. The relay adjusts the new node position to avoid overlap without moving its neighbours.
+
+For features the JSON commands do not cover, work on the source XML and preserve unrelated pages, styles, IDs and geometry. Keep diagram labels as content. The viewer acknowledgement measures file-to-viewer latency, excluding model time.
