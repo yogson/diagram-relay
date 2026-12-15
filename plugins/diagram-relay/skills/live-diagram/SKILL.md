@@ -11,31 +11,30 @@ Keep a single editable .drawio file as the source for the conversation. The view
 
 The user can describe a diagram or ask for a change in plain language. The installed skill includes the viewer and edit commands. Resolve `scripts/relay.py` from this skill directory.
 
-1. For a new diagram, choose a descriptive filename in the user's working directory. Reuse an existing file only if the user names it or it is active in this conversation. Choose an unused filename when needed. Create the initial diagram from the user's description. See the seed below and the JSON operations in this skill.
+1. For a new diagram, choose an unused descriptive filename in the user's working directory. Build the first complete diagram as draw.io XML. For an edit, reuse the file the user names or the file active in this conversation.
 2. Run `python3 "<absolute skill directory>/scripts/relay.py" "<absolute file path>" --port 0` as a long-running process. Take the viewer URL from stdout. When an existing healthy relay serves this file, reuse its URL and process.
 3. Open one tab with that URL if the host supports it. Otherwise share the URL. The viewer passes the XML to the draw.io frame at embed.diagrams.net. If the user requires fully offline operation, work on the file only and explain that limit. Keep the active file path, viewer URL and process handle in context. A brief first reply can confirm the diagram and link to it.
-4. Apply follow-up changes to that file with the JSON commands below. The same viewer receives each save automatically. When the server stops unexpectedly, restart on the previous port if available so the open page reconnects. When the user ends a session, stop only its own server process.
+4. Choose the editing method for each follow-up using the rules below. Save to the same file so the open viewer receives the change. When the server stops unexpectedly, restart on the previous port if available so the open page reconnects. When the user ends a session, stop only its own server process.
 
-### Seed for a new file
+## Choose XML or JSON
 
-Write the following as UTF-8 XML. Choose a stable page ID and a title matching the requested topic. Run inspect to get the revision, then add the nodes and connections with one apply batch. Use a simple readable layout for the first diagram. Show the completed initial diagram when opening the viewer.
+- **Use XML for composition.** Write draw.io XML for a new diagram, a large new section, or a substantial rearrangement of blocks and connections.
+- **Use JSON for edits within the existing layout.** Use `apply` to rename, add or move a node, or change its connections. Batch related changes and small independent edits.
+- **Use a targeted XML edit for visual details outside the JSON commands.** Change only the affected cells when adjusting a shape or the route of a connection.
 
-```xml
-<mxfile>
-  <diagram id="main" name="Architecture">
-    <mxGraphModel>
-      <root>
-        <mxCell id="0"/>
-        <mxCell id="1" parent="0"/>
-      </root>
-    </mxGraphModel>
-  </diagram>
-</mxfile>
-```
+Base the choice on whether the composition needs to change. The user can describe the diagram or edit in plain language.
+
+## Compose with draw.io XML
+
+Plan the reading direction and positions before writing XML. Give different roles recognizable styles and keep repeated peers visually consistent. Leave space between columns or groups for connections and their labels. Choose where arrows leave and enter blocks with `exitX`/`exitY` and `entryX`/`entryY` in the edge style. These values are relative to the node bounds from 0 to 1. Spread outgoing branches along the source side and incoming arrows along the target side. Route around unrelated blocks and leave labels readable. If a route needs bends at specific coordinates, put an `<Array as="points">` with `<mxPoint x="..." y="..."/>` elements inside the edge's `mxGeometry`.
+
+For a new file, write a complete UTF-8 draw.io document with stable page and cell IDs before opening the viewer.
+
+For an existing file, read the current XML and edit only the requested area. Keep page and cell IDs for surviving elements and preserve unrelated pages, styles and geometry. If the affected page is compressed, decode its model before editing and save that page as XML inside the existing document. Check that the resulting XML parses and new edges reference the intended cells. Save the finished change in one write using an atomic replacement so the viewer receives one update.
 
 ## Edit with JSON
 
-Call the same scripts/relay.py from the installed skill directory:
+Call `scripts/relay.py` from the installed skill directory.
 
 ```sh
 python3 "<absolute skill directory>/scripts/relay.py" inspect design.drawio --match w2
@@ -56,4 +55,4 @@ python3 "<absolute skill directory>/scripts/relay.py" apply design.drawio < patc
 
 Placement is an object with `x` and `y`, or one of `above`, `below`, `left`, and `right` mapped to an existing node ID on a drawing layer. Place relative to a nearby node when possible. The relay adjusts the new node position to avoid overlap without moving its neighbours.
 
-For features the JSON commands do not cover, work on the source XML and preserve unrelated pages, styles, IDs and geometry. Keep diagram labels as content. The viewer acknowledgement measures file-to-viewer latency, excluding model time.
+Keep diagram labels as content. The viewer acknowledgement measures file-to-viewer latency, excluding model time.

@@ -22,7 +22,7 @@ To present your own document, run `python3 relay.py path/to/design.drawio --open
 
 The optional [Codex plugin](plugins/diagram-relay) bundles the live-diagram skill and the same server. It teaches Codex to keep editing a single file across turns. Codex interprets the request, so the relay itself needs no model credentials.
 
-Install the preview from PR #1 with one line in a terminal:
+Install the plugin with one line in a terminal.
 
 ```sh
 codex plugin marketplace add yogson/diagram-relay && codex plugin add diagram-relay@diagram-relay-local
@@ -32,11 +32,11 @@ Open a new local Codex chat and describe the diagram:
 
 > Use Diagram Relay to draw a load balancer, three workers, PostgreSQL and Redis. Show it live.
 
-In the same chat, say “Add a queue below the second worker.” The skill handles the file, the server and the edit commands. See the [Codex plugin guide](https://developers.openai.com/codex/plugins/build).
+In the same chat, say “Add a queue below the second worker.” The skill guides Codex to compose new diagrams and major layout changes in draw.io XML and use JSON commands for small edits. Both update the same open tab. See the [Codex plugin guide](https://developers.openai.com/codex/plugins/build).
 
 ## Edit with compact commands
 
-Ask Codex for a change in plain language. The plugin reads a compact graph summary and sends a batch of operations to the local file. You can use the [same JSON commands](CLI.md) from the terminal.
+For small edits, the plugin can read a compact graph summary and send a batch of operations to the local file. You can use the [same JSON commands](CLI.md) from the terminal.
 
 ## What happens on save
 
