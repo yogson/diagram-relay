@@ -2,7 +2,7 @@
 
 Talk through a system design while everyone watches the same diagram. Your coding agent changes a local `.drawio` file. Diagram Relay sends each revision to the open draw.io editor in your browser.
 
-[Русская инструкция](README.ru.md) · [Example diagram](examples/service.drawio) · [MIT license](LICENSE)
+[Example diagram](examples/service.drawio) · [MIT license](LICENSE)
 
 ## Try it in a minute
 
