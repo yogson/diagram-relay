@@ -1,6 +1,6 @@
 # Edit a draw.io file from the command line
 
-The same `relay.py` command opens a live viewer, reads a page summary, and edits the original file. The Codex plugin uses these commands for natural-language edits.
+The same `relay.py` command opens a live viewer, reads a page summary, and edits the original file. The plugin for Codex and Claude Code uses these commands for natural-language edits.
 
 ## Read the graph
 

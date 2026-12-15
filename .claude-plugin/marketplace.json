@@ -1,0 +1,15 @@
+{
+  "name": "diagram-relay",
+  "owner": { "name": "yogson" },
+  "metadata": {
+    "description": "Live draw.io diagrams edited from a coding agent conversation."
+  },
+  "plugins": [
+    {
+      "name": "diagram-relay",
+      "source": "./plugins/diagram-relay",
+      "description": "Open a draw.io editor for one local file and see changes from the conversation live.",
+      "category": "productivity"
+    }
+  ]
+}

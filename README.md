@@ -36,6 +36,23 @@ Open a new local Codex chat and describe the diagram:
 
 In the same chat, say “Add a queue below the second worker.” The skill guides Codex to compose new diagrams and major layout changes in draw.io XML and use JSON commands for small edits. Both update the same open tab. See the [Codex plugin guide](https://developers.openai.com/codex/plugins/build).
 
+## Use with Claude Code
+
+The same plugin works in Claude Code. Install it from a Claude Code chat:
+
+```text
+/plugin install diagram-relay --marketplace yogson/diagram-relay
+```
+
+On Claude Code versions before 2.1.275, add the marketplace first:
+
+```text
+/plugin marketplace add yogson/diagram-relay
+/plugin install diagram-relay@diagram-relay
+```
+
+Start a new session and ask for a live diagram, as in the Codex example above. Claude Code runs the relay in the background and keeps editing the same file across turns.
+
 ## Edit with compact commands
 
 For small edits, the plugin can read a compact graph summary and send a batch of operations to the local file. You can use the [same JSON commands](CLI.md) from the terminal.
