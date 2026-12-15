@@ -21,11 +21,13 @@
     padding: 7px 12px; border-radius: 8px; cursor: pointer }
   button:hover { background: #e7eef3 }
   button:disabled { opacity: .5; cursor: default }
+  #page { color: #8a5a00; font-size: 13px }
   iframe { border: none; width: 100%; height: 100%; min-height: 0 }
 </style>
 <header>
   <strong>Diagram Relay</strong>
   <span id="name"></span>
+  <span id="page" role="status" hidden></span>
   <output aria-live="polite"></output>
   <button id="download" hidden>Download draft</button>
   <button id="fit" disabled>Fit</button>
@@ -42,6 +44,7 @@
   const fit = document.getElementById("fit")
   const retry = document.getElementById("retry")
   const download = document.getElementById("download")
+  const pageHint = document.getElementById("page")
   download.textContent = local("Download draft", "Скачать черновик")
   fit.textContent = local("Fit", "Вписать")
   retry.textContent = local("Retry", "Повторить")
@@ -61,6 +64,8 @@
   let saveTimer
   let ownRevisions = []
   let deferred = null
+  let shownXml = null
+  let probe = null
 
   function status() {
     let text
@@ -92,12 +97,12 @@
     frame.contentWindow.postMessage(JSON.stringify(message), origin)
   }
 
-  function canonical(xml) {
+  function pages(xml) {
     // Compare diagram content, not serialization: attribute order, view settings and number format vary.
     const doc = new DOMParser().parseFromString(xml, "application/xml")
     if (doc.getElementsByTagName("parsererror").length) return null
     const top = doc.documentElement
-    const pages = top.tagName === "mxfile"
+    const elements = top.tagName === "mxfile"
       ? [...top.children].filter(element => element.tagName === "diagram") : [top]
     const node = element => [
       element.tagName,
@@ -106,11 +111,55 @@
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
       [...element.children].map(node)
     ]
-    return JSON.stringify(pages.map(page => {
+    return elements.map((page, index) => {
       const model = page.tagName === "mxGraphModel" ? page : page.querySelector(":scope > mxGraphModel")
       const root = model?.querySelector(":scope > root")
-      return root ? node(root) : page.textContent.trim()
-    }))
+      return {
+        id: page.getAttribute("id") || "page-" + (index + 1),
+        name: page.getAttribute("name") || local("Page ", "Страница ") + (index + 1),
+        content: JSON.stringify(root ? node(root) : page.textContent.trim())
+      }
+    })
+  }
+
+  function canonical(xml) {
+    // Page order, names and cells. Scroll position (dx, dy) and other view settings are left out.
+    const list = pages(xml)
+    return list && JSON.stringify(list.map(page => [page.id, page.name, page.content]))
+  }
+
+  function changedPage(before, after) {
+    // The page to show after a merge: a page the file just gained, otherwise the first changed one.
+    const list = pages(after)
+    const old = new Map((pages(before) || []).map(page => [page.id, page.content]))
+    if (!list || list.length < 2) return null
+    const changed = list.map((page, index) => ({...page, index, count: list.length}))
+      .filter(page => old.get(page.id) !== page.content)
+    return changed.find(page => !old.has(page.id)) || changed[0] || null
+  }
+
+  function showPage(target) {
+    // draw.io has no "select page" message. Ask which page is open (an empty viewbox
+    // only replies), then step through pages with the editor's own next/previous actions.
+    clearTimeout(probe?.timer)
+    probe = {target, timer: setTimeout(() => {
+      probe = null
+      pageHint.textContent = local("Updated page: ", "Изменена страница: ") + target.name
+      pageHint.hidden = false
+    }, 2000)}
+    send({action: "viewbox", viewbox: null})
+  }
+
+  function stepToPage(current) {
+    const {target} = probe
+    clearTimeout(probe.timer)
+    probe = null
+    if (typeof current !== "number" || current === target.index) return
+    const forward = ((target.index - current) % target.count + target.count) % target.count
+    const steps = forward <= target.count / 2 ? forward : target.count - forward
+    const action = forward <= target.count / 2 ? "nextPage" : "previousPage"
+    for (let step = 0; step < steps; step++) send({action: "invokeAction", actionName: action})
+    send({action: "fit", border: 28, maxScale: 1.4})
   }
 
   function keepDeferred(merged) {
@@ -174,6 +223,7 @@
         }
         if (latest?.version === base || latest?.version === revision) latest = null
         shown = revision
+        shownXml = xml
         if (draft === xml) draft = null
       }
     } catch {
@@ -216,11 +266,19 @@
       // draw.io also emits autosave while applying a merge, before its acknowledgement.
       // Keep the last one and decide after the merge whether it holds a user edit.
       if (pending) deferred = message.xml
-      else {
+      else if (!saving && canonical(message.xml) === canonical(shownXml)) {
+        // Switching pages or scrolling also autosaves. Nothing changed, so keep the file as it is.
+        draft = null
+        clearTimeout(saveTimer)
+        status()
+      } else {
         draft = message.xml
         scheduleSave()
       }
-    } else if (message.error && pending) {
+    } else if (message.event === "viewbox" && probe) {
+      stepToPage(message.currentPage)
+    } else if (message.error && pending && message.error !== "unknownMessage") {
+      // An unknown message is only our page probe on an older editor; the probe timer handles it.
       fail()
     } else if (pending && message.event === (shown ? "merge" : "load")) {
       clearTimeout(watchdog)
@@ -230,9 +288,14 @@
       }
       if (!shown) send({action: "fit", border: 28, maxScale: 1.4})
       const merged = pending
+      const target = shown ? changedPage(shownXml, merged.xml) : null
       shown = merged.version
+      shownXml = merged.xml
       pending = null
+      pageHint.hidden = true
+      // draw.io autosaves during every merge; only a real user edit becomes a draft here.
       keepDeferred(merged)
+      if (target && !draft) showPage(target)
       update()
     }
   })
