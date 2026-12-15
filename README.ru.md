@@ -23,7 +23,7 @@ python3 relay.py examples/service.drawio --open
 Установи версию из PR №1 одной строкой в терминале:
 
 ```sh
-codex plugin marketplace add yogson/diagram-relay --ref feat/json-diagram-edits && codex plugin add diagram-relay@diagram-relay-local
+codex plugin marketplace add yogson/diagram-relay && codex plugin add diagram-relay@diagram-relay-local
 ```
 
 Открой новый локальный чат Codex и опиши схему.

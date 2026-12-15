@@ -25,7 +25,7 @@ The optional [Codex plugin](plugins/diagram-relay) bundles the live-diagram skil
 Install the preview from PR #1 with one line in a terminal:
 
 ```sh
-codex plugin marketplace add yogson/diagram-relay --ref feat/json-diagram-edits && codex plugin add diagram-relay@diagram-relay-local
+codex plugin marketplace add yogson/diagram-relay && codex plugin add diagram-relay@diagram-relay-local
 ```
 
 Open a new local Codex chat and describe the diagram:
