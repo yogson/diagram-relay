@@ -676,6 +676,16 @@ def file_lock(path):
         yield
 
 
+def current_snapshot(path):
+    """Read the file before a write. Another writer may be mid-save, so ask the caller to retry."""
+    try:
+        return read_snapshot(path)
+    except EditError:
+        raise
+    except (ValueError, ET.ParseError) as error:
+        raise EditError(f"The file is not readable yet: {error}", "busy") from error
+
+
 def require_revision(snapshot, revision):
     if snapshot["version"] != revision:
         raise EditError("File changed since the edit began", "conflict", revision=snapshot["version"])
@@ -692,7 +702,7 @@ def atomic_save(path, data, revision):
             out.flush()
             os.fsync(out.fileno())
         name.chmod(stat.S_IMODE(path.stat().st_mode))
-        require_revision(read_snapshot(path), revision)
+        require_revision(current_snapshot(path), revision)
         name.replace(path)
         return hashlib.sha256(data).hexdigest()
     finally:
@@ -707,11 +717,7 @@ def replace_diagram(path, data, revision):
     validate_diagram(data.decode("utf-8-sig"))
     proposed = hashlib.sha256(data).hexdigest()
     with file_lock(path):
-        try:
-            snapshot = read_snapshot(path)
-        except (ValueError, ET.ParseError) as error:
-            # Another writer may be mid-save: let the editor retry instead of giving up.
-            raise EditError(f"The file is not readable yet: {error}", "busy") from error
+        snapshot = current_snapshot(path)
         if snapshot["version"] == proposed:
             return {"revision": proposed}
         require_revision(snapshot, revision)
@@ -740,7 +746,7 @@ def apply(path, request):
     if not isinstance(operations, list):
         raise EditError("operations must be an array")
     with file_lock(path):
-        snapshot = read_snapshot(path)
+        snapshot = current_snapshot(path)
         require_revision(snapshot, revision)
         document = Document(snapshot["xml"])
         edited = {}
@@ -788,7 +794,7 @@ def replace_page(path, data, revision, page_id, name=None):
         raise EditError("Pass one page as <mxGraphModel> or <diagram> with an uncompressed model")
     Page(model, model, False).check_references()
     with file_lock(path):
-        snapshot = read_snapshot(path)
+        snapshot = current_snapshot(path)
         require_revision(snapshot, revision)
         document = Document(snapshot["xml"])
         document.ensure_file()

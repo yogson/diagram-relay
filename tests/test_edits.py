@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 import zlib
@@ -280,6 +281,32 @@ class EditTests(unittest.TestCase):
             "messages": [{"from": "a", "to": "b", "label": "?"}]}, code=2)
         self.assertEqual(error["error"], "unknown_cell")
         self.assertEqual((error["operation"], error["item"]), (0, 0))
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_page_replace_and_apply_retry_while_the_file_is_unreadable(self):
+        before = self.cli("inspect")
+        self.file.write_bytes(b"<mxfile><diagram")
+        page = '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel>'
+        replaced = self.replace_page(before["revision"], page, "--page", "login", code=2)
+        self.assertEqual(replaced["error"], "busy")
+        applied = self.batch(before, {"op": "set_label", "id": "w2", "label": "Orders"}, code=2)
+        self.assertEqual(applied["error"], "busy")
+        pages = self.cli("apply", data={"revision": before["revision"], "operations": [
+            {"op": "add_page", "id": "flows"}]}, code=2)
+        self.assertEqual(pages["error"], "busy")
+        self.assertEqual(self.file.read_bytes(), b"<mxfile><diagram")
+
+    def test_writes_report_busy_while_another_writer_is_saving(self):
+        before = self.cli("inspect")
+        page = '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel>'
+        saving = ValueError("File is being written")
+        with mock.patch.object(edits, "read_snapshot", side_effect=saving):
+            with self.assertRaises(edits.EditError) as replaced:
+                edits.replace_page(self.file, page.encode(), before["revision"], "login")
+            with self.assertRaises(edits.EditError) as applied:
+                edits.apply(self.file, {"revision": before["revision"], "page": before["page"],
+                                        "operations": [{"op": "set_label", "id": "w2", "label": "Orders"}]})
+        self.assertEqual((replaced.exception.code, applied.exception.code), ("busy", "busy"))
         self.assertEqual(self.file.read_bytes(), self.original)
 
 if __name__ == "__main__":
