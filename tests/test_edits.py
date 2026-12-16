@@ -633,5 +633,25 @@ class EditTests(unittest.TestCase):
         summary = self.cli("inspect", "--summary")["pages"][0]["nodes"]
         self.assertEqual(summary, [{"Box [box]": ["Inner [inner]"]}])
 
+    def test_summary_does_not_count_edge_labels_as_missing_nodes(self):
+        self.file.write_text(
+            '<mxfile><diagram id="p" name="P"><mxGraphModel><root>'
+            '<mxCell id="0"/><mxCell id="1" parent="0"/>'
+            '<mxCell id="a" value="A" vertex="1" parent="1"><mxGeometry width="80" height="40" as="geometry"/></mxCell>'
+            '<mxCell id="b" value="B" vertex="1" parent="1"><mxGeometry x="200" width="80" height="40" as="geometry"/></mxCell>'
+            '<mxCell id="e" edge="1" parent="1" source="a" target="b"><mxGeometry relative="1" as="geometry"/></mxCell>'
+            '<mxCell id="e-label" value="calls" style="edgeLabel;" vertex="1" connectable="0" parent="e">'
+            '<mxGeometry x="-0.1" relative="1" as="geometry"/></mxCell>'
+            '</root></mxGraphModel></diagram></mxfile>', encoding="utf-8")
+        page = self.cli("inspect", "--summary")["pages"][0]
+        self.assertEqual(page["nodes"], ["A [a]", "B [b]"])
+        self.assertEqual(page["edges"], 1)
+
+    def test_summary_reports_nodes_beyond_the_limit(self):
+        result = edits.summary(self.file.resolve(), limit=3)
+        nodes = result["pages"][0]["nodes"]
+        self.assertEqual(len(nodes), 4)
+        self.assertRegex(nodes[-1], r"^\.\.\. [0-9]+ more nodes$")
+
 if __name__ == "__main__":
     unittest.main()

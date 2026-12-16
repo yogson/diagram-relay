@@ -37,8 +37,15 @@ def load():
     except (OSError, ValueError):
         return {}
     entries = data.get("diagrams") if isinstance(data, dict) else None
-    return {key: value for key, value in entries.items() if isinstance(value, dict)} \
-        if isinstance(entries, dict) else {}
+    if not isinstance(entries, dict):
+        return {}
+    # The file may be hand-edited or written by another version: keep only well-formed records.
+    return {key: value for key, value in entries.items() if isinstance(value, dict)
+            and isinstance(value.get("seen", 0), (int, float)) and not isinstance(value.get("seen"), bool)}
+
+
+def entry(path):
+    return load().get(str(path), {})
 
 
 def remember(path, **fields):
@@ -55,18 +62,18 @@ def remember(path, **fields):
                                              prefix=".recent-", delete=False) as out:
                 json.dump({"diagrams": dict(kept)}, out, ensure_ascii=False, indent=1)
             Path(out.name).replace(target)
-    except OSError:
+    except (OSError, ValueError, TypeError):
         pass
 
 
 def port(path):
-    value = load().get(str(path), {}).get("port")
+    value = entry(path).get("port")
     return value if isinstance(value, int) and 0 < value <= 65535 else None
 
 
 def live_url(path, number):
     """The viewer URL when a relay on this port serves this very file."""
-    if number is None:
+    if not number:
         return None
     url = f"http://127.0.0.1:{number}/"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

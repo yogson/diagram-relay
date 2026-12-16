@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 from pathlib import Path
 import socket
 import subprocess
@@ -189,6 +190,54 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(registry.live_url(self.file, number), url)
         self.assertIsNone(registry.live_url(other, number))
         self.stop(proc)
+
+
+    def test_explicit_port_zero_starts_a_second_relay_beside_a_running_one(self):
+        _, url = self.start()
+        proc = subprocess.Popen([sys.executable, str(ROOT / "relay.py"), str(self.file), "--port", "0"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.terminate)
+        fresh = proc.stdout.readline().strip()
+        self.assertTrue(fresh.startswith("http://127.0.0.1:"))
+        self.assertNotEqual(fresh, url)
+        self.assertNotIn("Attached", proc.stdout.readline())
+
+    def test_a_relay_stopped_on_purpose_is_not_reported(self):
+        def edit():
+            request = {"page": "service-architecture",
+                       "operations": [{"op": "set_label", "id": "lb", "label": "LB"}]}
+            proc = self.run_relay("apply", str(self.file), input=json.dumps(request))
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            return json.loads(proc.stdout)
+
+        proc, _ = self.start()
+        proc.send_signal(signal.SIGINT)
+        proc.wait(10)
+        self.assertTrue(registry.entry(self.file)["closed"])
+        self.assertNotIn("relay", edit())
+        # A relay that dies without Ctrl+C, for example with its session, is still reported.
+        proc, _ = self.start()
+        self.assertFalse(registry.entry(self.file)["closed"])
+        self.stop(proc)
+        self.assertEqual(edit()["relay"], "stopped")
+
+    def test_malformed_recent_list_never_breaks_edits_or_listing(self):
+        home = registry.home()
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "recent.json").write_text(json.dumps({"diagrams": {
+            "/elsewhere/a.drawio": {"seen": "x"}, str(self.file): {"seen": None, "port": "p"},
+            "/elsewhere/b.drawio": [1]}}), encoding="utf-8")
+        request = {"page": "service-architecture", "operations": [{"op": "set_label", "id": "lb", "label": "LB"}]}
+        proc = self.run_relay("apply", str(self.file), input=json.dumps(request))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("revision", json.loads(proc.stdout))
+        listed = self.run_relay("recent")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual([item["path"] for item in json.loads(listed.stdout)["diagrams"]], [str(self.file)])
+
+    def test_remembered_port_is_bound_exclusively_on_windows(self):
+        self.assertEqual(relay.Server.allow_reuse_address, os.name != "nt")
 
 
 if __name__ == "__main__":

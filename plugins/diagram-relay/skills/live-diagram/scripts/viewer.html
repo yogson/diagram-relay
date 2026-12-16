@@ -53,6 +53,8 @@
   // Set from the first snapshot; a different value means this port now serves another file.
   let fileId = null
   let moved = false
+  // After every (re)connect, hold autosave until a snapshot proves the port still serves our file.
+  let confirmed = false
   let invalid = false
   let ready = false
   let failed = false
@@ -214,7 +216,7 @@
 
   function scheduleSave(delay = 120) {
     clearTimeout(saveTimer)
-    if (connected && draft && !saving && !saveError) saveTimer = setTimeout(saveDraft, delay)
+    if (connected && confirmed && draft && !saving && !saveError) saveTimer = setTimeout(saveDraft, delay)
     status()
   }
 
@@ -323,8 +325,8 @@
   })
 
   const stream = new EventSource("/events")
-  stream.onopen = () => { connected = true; scheduleSave() }
-  stream.onerror = () => { connected = false; status() }
+  stream.onopen = () => { connected = true; confirmed = false; status() }
+  stream.onerror = () => { connected = false; confirmed = false; status() }
   stream.addEventListener("invalid", () => { invalid = true; status() })
   stream.addEventListener("diagram", event => {
     const snapshot = JSON.parse(event.data)
@@ -338,6 +340,10 @@
       return
     }
     fileId = fileId || snapshot.file
+    if (!confirmed) {
+      confirmed = true
+      scheduleSave()
+    }
     const ownIndex = ownRevisions.indexOf(snapshot.version)
     if (ownIndex !== -1) {
       ownRevisions = ownRevisions.slice(ownIndex + 1)

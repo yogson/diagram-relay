@@ -85,6 +85,12 @@ def events(path):
         time.sleep(POLL_SECONDS)
 
 
+class Server(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR lets a second socket bind a port that is still in use, which would
+    # split a remembered port between two relays. Bind exclusively there and fall back to a free port.
+    allow_reuse_address = os.name != "nt"
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         from edits import EditError, replace_diagram
@@ -191,7 +197,8 @@ def main():
     if args.port is not None and not 0 <= args.port <= 65535:
         parser.error("Choose a port between 0 and 65535")
     previous = registry.port(path)
-    running = registry.live_url(path, args.port or previous)
+    # An explicit --port 0 asks for a fresh relay, so only a remembered or named port can attach.
+    running = registry.live_url(path, previous if args.port is None else args.port)
     if running:
         # Another session's relay already serves this file: share its tab instead of a second one.
         registry.remember(path)
@@ -205,7 +212,7 @@ def main():
         if number is None:
             continue
         try:
-            server = ThreadingHTTPServer(("127.0.0.1", number), Handler)
+            server = Server(("127.0.0.1", number), Handler)
             break
         except OSError as exc:
             error = exc
@@ -215,7 +222,7 @@ def main():
         server.diagram = path
         server.authority = f"127.0.0.1:{server.server_port}"
         url = f"http://{server.authority}/"
-        registry.remember(path, port=server.server_port)
+        registry.remember(path, port=server.server_port, closed=False)
         print(url, flush=True)
         print(f"Watching {path}. Press Ctrl+C to stop.", flush=True)
         if args.open:
@@ -223,7 +230,8 @@ def main():
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            pass
+            # Stopped on purpose: edits should not ask the agent to bring it back.
+            registry.remember(path, closed=True)
 
 
 if __name__ == "__main__":

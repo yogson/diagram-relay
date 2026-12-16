@@ -356,7 +356,11 @@ class Page:
 
         layers = [cell_id for cell_id in children if self.is_layer(cell_id)]
         result = [entry for layer in layers for entry in entries(layer)]
-        total = sum(1 for cell in self.cells.values() if cell.vertex)
+        # Count what the walk can reach: edge labels are vertices too, but they live inside edges.
+        def reachable(parent_id):
+            return sum(1 + reachable(cell.id) for cell in children.get(parent_id, []))
+
+        total = sum(reachable(layer) for layer in layers)
         if total > shown:
             result.append(f"... {total - shown} more nodes")
         return result
@@ -1196,7 +1200,8 @@ def main(argv=None):
         registry.remember(path)
         # Tell the agent when the tab it opened no longer receives changes.
         number = registry.port(path)
-        if number is not None and registry.live_url(path, number) is None:
+        if (number is not None and not registry.entry(path).get("closed")
+                and registry.live_url(path, number) is None):
             result["relay"] = "stopped"
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
     return 0

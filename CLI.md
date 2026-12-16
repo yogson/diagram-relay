@@ -38,7 +38,7 @@ Copy the page from that response into a file called `patch.json`.
 python3 relay.py apply examples/service.drawio < patch.json
 ```
 
-Without `revision` the batch applies to the file as it is now, and fails as a whole if a named cell is gone. Add `"revision"` from inspect or the last apply to reject the batch when the file changed at all. A batch with `remove` and `"cascade": true`, or with `remove_page`, needs `revision` and otherwise fails with `revision_required`. A successful response lists the changes and the new revision. A `warnings` array lists pairs of nodes that the batch made overlap. When the file's relay was started before and no longer runs, the response adds `"relay": "stopped"`. A failed batch returns exit status 2 and a JSON error on stdout. An operation error includes its zero-based index in the batch. The file changes only after the whole batch succeeds.
+Without `revision` the batch applies to the file as it is now, and fails as a whole if a named cell is gone. Add `"revision"` from inspect or the last apply to reject the batch when the file changed at all. A batch with `remove` and `"cascade": true`, or with `remove_page`, needs `revision` and otherwise fails with `revision_required`. A successful response lists the changes and the new revision. A `warnings` array lists pairs of nodes that the batch made overlap. When the file's relay was started before and ended without Ctrl+C, the response adds `"relay": "stopped"`. A failed batch returns exit status 2 and a JSON error on stdout. An operation error includes its zero-based index in the batch. The file changes only after the whole batch succeeds.
 
 | Operation | Required fields | Optional fields |
 | --- | --- | --- |
