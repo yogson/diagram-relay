@@ -29,7 +29,22 @@ STYLES = {
     "database": ("shape=cylinder3;boundedLbl=1;fillColor=#EDE9FE;strokeColor=#6D28D9;", 150, 88),
     "cache": ("shape=process;fillColor=#FFE4E6;strokeColor=#BE123C;", 150, 72),
     "queue": ("shape=process;fillColor=#FEF3C7;strokeColor=#B45309;", 150, 72),
+    "group": ("rounded=1;arcSize=4;dashed=1;fillColor=#F8FAFC;strokeColor=#64748B;container=1;collapsible=0;"
+              "recursiveResize=0;verticalAlign=top;align=left;spacingLeft=12;spacingTop=4;fontStyle=1;", 240, 160),
 }
+# Style keys a node kind owns. set_kind replaces these and keeps the rest.
+KIND_KEYS = {key.split("=")[0] for style, _, _ in STYLES.values() for key in style.split(";") if key} | {
+    "ellipse", "rhombus", "triangle", "hexagon", "cloud", "text", "perimeter", "size", "backgroundOutline",
+    "arcSize", "shape", "rounded", "dashed"}
+GROUP_PAD = 20
+GROUP_HEADER = 40
+COLORS = {
+    "blue": ("#DBEAFE", "#2563EB"), "green": ("#DCFCE7", "#16A34A"), "red": ("#FEE2E2", "#DC2626"),
+    "orange": ("#FFEDD5", "#EA580C"), "yellow": ("#FEF3C7", "#B45309"), "purple": ("#EDE9FE", "#6D28D9"),
+    "pink": ("#FFE4E6", "#BE123C"), "gray": ("#F1F5F9", "#64748B"),
+}
+HEX_COLOR = re.compile(r"#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})\Z")
+SIDES = {"top": (0.5, 0), "bottom": (0.5, 1), "left": (0, 0.5), "right": (1, 0.5)}
 CELL_STYLE = "html=1;whiteSpace=wrap;fontColor=#172033;fontSize=14;strokeWidth=1.5;"
 EDGE_STYLE = "edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;"
 MODEL_ATTRIBUTES = {"grid": "1", "gridSize": "10", "guides": "1", "tooltips": "1", "connect": "1",
@@ -177,6 +192,35 @@ class Cell:
         self.label_owner.set(self.label_key, label)
         return True
 
+    def style(self):
+        return [part for part in self.cell.get("style", "").split(";") if part]
+
+    def style_value(self, key):
+        for part in self.style():
+            name, _, value = part.partition("=")
+            if name == key:
+                return value
+        return None
+
+    def set_style(self, parts):
+        style = "".join(part + ";" for part in parts)
+        if style == self.cell.get("style", ""):
+            return False
+        self.cell.set("style", style)
+        return True
+
+    def update_style(self, values):
+        parts = [part for part in self.style() if part.partition("=")[0] not in values]
+        parts += [f"{key}={value}" for key, value in values.items()]
+        current = {part.partition("=")[0]: part.partition("=")[2] for part in self.style()}
+        if all(current.get(key) == str(value) for key, value in values.items()):
+            return False
+        return self.set_style(parts)
+
+    @property
+    def group(self):
+        return self.vertex and self.style_value("container") == "1"
+
     def geometry(self):
         geometry = self.cell.find("mxGeometry")
         if geometry is None or geometry.get("relative") == "1":
@@ -263,6 +307,8 @@ class Page:
         node_data = []
         for cell in nodes:
             data = {"id": cell.id, "label": cell.label()}
+            if not self.is_layer(cell.cell.get("parent")):
+                data["group"] = cell.cell.get("parent")
             if geometry and cell.bounds() is not None:
                 data["bounds"] = cell.bounds()
                 data["parent"] = cell.cell.get("parent")
@@ -280,11 +326,33 @@ class Page:
             edge_data.append(data)
         return {"nodes": node_data, "edges": edge_data}
 
-    def placement(self, placement, width, height, moving=None):
-        obstacles = [cell.bounds() for cell in self.cells.values()
-                     if cell.vertex and cell.id != moving and self.is_layer(cell.cell.get("parent"))]
-        obstacles = [bounds for bounds in obstacles if bounds is not None]
+    def anchor(self, placement):
+        """The node a relative placement names, or None for x/y and default placement."""
+        if not isinstance(placement, dict) or set(placement) == {"x", "y"} or len(placement) != 1:
+            return None
+        direction, anchor_id = next(iter(placement.items()))
+        if direction not in {"above", "below", "left", "right"}:
+            return None
+        return self.vertex(string(anchor_id, direction))
+
+    def children(self, container, moving=None):
+        return [cell for cell in self.cells.values() if cell.vertex and cell.id != moving
+                and cell.cell.get("parent") == container and cell.bounds() is not None]
+
+    def placement(self, placement, width, height, moving=None, container=None):
+        """Coordinates for a node of this size, relative to its container (a layer or a group)."""
+        nested = container is not None and not self.is_layer(container)
+        if nested:
+            obstacles = [cell.bounds() for cell in self.children(container, moving)]
+        else:
+            obstacles = [cell.bounds() for cell in self.cells.values()
+                         if cell.vertex and cell.id != moving and self.is_layer(cell.cell.get("parent"))]
+            obstacles = [bounds for bounds in obstacles if bounds is not None]
         if placement is None:
+            if nested:
+                if not obstacles:
+                    return GROUP_PAD, GROUP_HEADER
+                return min(x for x, y, w, h in obstacles), max(y + h for x, y, w, h in obstacles) + GAP
             rightmost = max((x + w for x, y, w, h in obstacles), default=0)
             return rightmost + GAP, min((y for x, y, w, h in obstacles), default=GAP)
         if not isinstance(placement, dict):
@@ -293,15 +361,67 @@ class Page:
             return number(placement["x"], "x"), number(placement["y"], "y")
         if len(placement) != 1 or next(iter(placement)) not in {"above", "below", "left", "right"}:
             raise EditError("placement requires x and y, or one of above, below, left, right")
-        direction, anchor_id = next(iter(placement.items()))
-        anchor = self.vertex(string(anchor_id, direction))
+        direction = next(iter(placement))
+        anchor = self.anchor(placement)
         if anchor.id == moving:
             raise EditError("A node cannot be placed relative to itself")
         bounds = anchor.bounds()
-        if bounds is None or not self.is_layer(anchor.cell.get("parent")):
-            raise EditError("Relative placement requires an anchor on a drawing layer")
-        ax, ay, aw, ah = bounds
-        return nearest_slot(direction, (ax, ay, aw, ah), (width, height), obstacles)
+        parent = anchor.cell.get("parent")
+        if bounds is None or (parent != container if nested else not self.is_layer(parent)):
+            raise EditError("Relative placement requires an anchor in the same group or on a drawing layer")
+        return nearest_slot(direction, bounds, (width, height), obstacles)
+
+    def overlaps(self):
+        """Pairs of sibling nodes whose boxes intersect. Text and lifelines overlap by design."""
+        boxes = {}
+        for cell in self.cells.values():
+            style = cell.cell.get("style", "")
+            if cell.vertex and cell.bounds() is not None and not style.startswith("text")                     and "shape=umlLifeline" not in style:
+                boxes.setdefault(cell.cell.get("parent"), []).append((cell.id, cell.bounds()))
+        pairs = set()
+        for siblings in boxes.values():
+            for index, (a, (ax, ay, aw, ah)) in enumerate(siblings):
+                for b, (bx, by, bw, bh) in siblings[index + 1:]:
+                    if ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah:
+                        pairs.add(tuple(sorted((a, b))))
+        return pairs
+
+    def grow(self, cell, width, height):
+        """Resize a node from its top-left corner. Siblings beyond its old right or bottom edge
+        shift by the growth, so the layout makes room instead of overlapping."""
+        x, y, old_width, old_height = cell.bounds()
+        dw, dh = max(0, width - old_width), max(0, height - old_height)
+        cell.geometry().set("width", str(width))
+        cell.geometry().set("height", str(height))
+        container = cell.cell.get("parent")
+        if dw or dh:
+            for other in self.children(container, cell.id):
+                ox, oy, _, _ = other.bounds()
+                nx = ox + dw if ox >= x + old_width else ox
+                ny = oy + dh if oy >= y + old_height else oy
+                if (nx, ny) != (ox, oy):
+                    position(other.geometry(), nx, ny)
+        self.fit(container)
+
+    def fit(self, group_id):
+        """Grow a group, and the groups around it, so every nested node sits inside its padding."""
+        group = self.cells.get(group_id)
+        if group is None or not group.group or group.bounds() is None:
+            return
+        children = self.children(group_id)
+        if not children:
+            return
+        boxes = [cell.bounds() for cell in children]
+        dx = max(0, GROUP_PAD - min(x for x, y, w, h in boxes))
+        dy = max(0, GROUP_HEADER - min(y for x, y, w, h in boxes))
+        if dx or dy:
+            for cell, (x, y, _, _) in zip(children, boxes):
+                position(cell.geometry(), x + dx, y + dy)
+        _, _, gw, gh = group.bounds()
+        width = max(gw, max(x + w for x, y, w, h in boxes) + dx + GROUP_PAD)
+        height = max(gh, max(y + h for x, y, w, h in boxes) + dy + GROUP_PAD)
+        if (width, height) != (gw, gh):
+            self.grow(group, width, height)
 
     def is_layer(self, cell_id):
         parent = self.cells.get(cell_id)
@@ -403,24 +523,142 @@ def position(geometry, x, y):
     geometry.set("y", str(y))
 
 
-def add_node(page, operation):
-    fields(operation, ("id", "label"), ("kind", "placement"))
-    cell_id = new_id(page, operation["id"])
-    kind = string(operation.get("kind", "service"), "kind")
+def node_kind(value):
+    kind = string(value, "kind")
     if kind not in STYLES:
         raise EditError(f"Unknown node kind {kind!r}", kinds=list(STYLES))
+    return kind
+
+
+def add_node(page, operation):
+    fields(operation, ("id", "label"), ("kind", "placement", "parent", "color"))
+    cell_id = new_id(page, operation["id"])
+    kind = node_kind(operation.get("kind", "service"))
     style, width, height = STYLES[kind]
-    layer = page.layer()
-    x, y = page.placement(operation.get("placement"), width, height)
-    cell = ET.Element("mxCell", id=cell_id, vertex="1", parent=layer, style=style + CELL_STYLE)
+    anchor = page.anchor(operation.get("placement"))
+    if "parent" in operation:
+        container = page.vertex(string(operation["parent"], "parent"))
+        if not container.group:
+            raise EditError(f"{container.id!r} is not a group", id=container.id)
+        container = container.id
+    elif anchor is not None and not page.is_layer(anchor.cell.get("parent")):
+        container = anchor.cell.get("parent")  # A node placed next to a nested node joins its group.
+    else:
+        container = page.layer()
+    x, y = page.placement(operation.get("placement"), width, height, container=container)
+    cell = ET.Element("mxCell", id=cell_id, vertex="1", parent=container, style=style + CELL_STYLE)
     geometry = ET.SubElement(cell, "mxGeometry", width=str(width), height=str(height), attrib={"as": "geometry"})
     position(geometry, x, y)
-    page.append(cell).set_label(label_value(operation["label"]))
-    return {"id": cell_id, "x": x, "y": y}
+    node = page.append(cell)
+    node.set_label(label_value(operation["label"]))
+    if "color" in operation:
+        node.update_style(color_values(node, {"color": operation["color"]}))
+    page.fit(container)
+    result = {"id": cell_id, "x": x, "y": y}
+    if not page.is_layer(container):
+        result["parent"] = container
+    return result
+
+
+def add_group(page, operation):
+    """Wrap existing sibling nodes in a labelled container that moves them as one."""
+    fields(operation, ("id", "label", "children"), ("color",))
+    group_id = new_id(page, operation["id"])
+    ids = operation["children"]
+    if not isinstance(ids, list) or not ids or len(set(map(str, ids))) != len(ids):
+        raise EditError("children must be a non-empty array of distinct node IDs")
+    children = [page.vertex(string(child, "child")) for child in ids]
+    parents = {child.cell.get("parent") for child in children}
+    if len(parents) != 1 or any(child.bounds() is None for child in children):
+        raise EditError("Group nodes that share one container and have a position")
+    container = parents.pop()
+    bounds = [child.bounds() for child in children]
+    # The group takes the children's top-left corner and grows to fit its padding and title,
+    # pushing neighbours aside rather than covering them.
+    x = min(b[0] for b in bounds)
+    y = min(b[1] for b in bounds)
+    inner_width = max(b[0] + b[2] for b in bounds) - x
+    inner_height = max(b[1] + b[3] for b in bounds) - y
+    cell = ET.Element("mxCell", id=group_id, vertex="1", parent=container, style=STYLES["group"][0] + CELL_STYLE)
+    geometry = ET.SubElement(cell, "mxGeometry", width=str(inner_width), height=str(inner_height),
+                             attrib={"as": "geometry"})
+    position(geometry, x, y)
+    group = Cell(cell, cell)
+    page.index(group)
+    # draw.io reads a container before its children, so insert it ahead of the first one.
+    first = min(list(page.root).index(child.element) for child in children)
+    page.root.insert(first, cell)
+    group.set_label(label_value(operation["label"]))
+    if "color" in operation:
+        group.update_style(color_values(group, {"color": operation["color"]}))
+    for child, (cx, cy, _, _) in zip(children, bounds):
+        child.cell.set("parent", group_id)
+        position(child.geometry(), cx - x + GROUP_PAD, cy - y + GROUP_HEADER)
+    width, height = inner_width + 2 * GROUP_PAD, inner_height + GROUP_HEADER + GROUP_PAD
+    page.grow(group, width, height)
+    return {"id": group_id, "x": x, "y": y, "width": width, "height": height}
+
+
+def set_kind(page, operation):
+    """Change a node's shape and colours to another kind, keeping its label, links and position."""
+    fields(operation, ("id", "kind"))
+    cell = page.vertex(string(operation["id"], "id"))
+    kind = node_kind(operation["kind"])
+    if cell.group and kind != "group" and page.children(cell.id):
+        raise EditError(f"Group {cell.id!r} still contains nodes", "has_dependents",
+                        ids=sorted(child.id for child in page.children(cell.id)))
+    style, width, height = STYLES[kind]
+    kept = [part for part in cell.style() if part.partition("=")[0] not in KIND_KEYS]
+    changed = cell.set_style([part for part in style.split(";") if part] + kept)
+    bounds = cell.bounds()
+    defaults = {(float(w), float(h)) for _, w, h in STYLES.values()}
+    if bounds is not None and bounds[2:] in defaults and bounds[2:] != (width, height):
+        # A node at another kind's default size takes this kind's size; neighbours make room.
+        page.grow(cell, width, height)
+        changed = True
+    return {"id": cell.id, "kind": kind} if changed else None
+
+
+def color_value(value, name, allow_none):
+    if not isinstance(value, str) or not (HEX_COLOR.fullmatch(value) or (allow_none and value == "none")):
+        raise EditError(f"{name} must be a #RGB or #RRGGBB colour" + (" or none" if allow_none else ""))
+    return value
+
+
+def color_values(cell, operation):
+    if "color" in operation:
+        if set(operation) & {"fill", "stroke"}:
+            raise EditError("Give color, or fill and stroke, not both")
+        name = string(operation["color"], "color")
+        if name not in COLORS:
+            raise EditError(f"Unknown color {name!r}", colors=list(COLORS))
+        fill, stroke = COLORS[name]
+        values = {"strokeColor": stroke} if cell.edge else {"fillColor": fill, "strokeColor": stroke}
+    else:
+        values = {}
+        if "fill" in operation:
+            if cell.edge:
+                raise EditError("Connections have no fill")
+            values["fillColor"] = color_value(operation["fill"], "fill", True)
+        if "stroke" in operation:
+            values["strokeColor"] = color_value(operation["stroke"], "stroke", True)
+    if "text" in operation:
+        values["fontColor"] = color_value(operation["text"], "text", False)
+    if not values:
+        raise EditError("Give color, fill, stroke or text")
+    return values
+
+
+def set_color(page, operation):
+    fields(operation, ("id",), ("color", "fill", "stroke", "text"))
+    cell = page.get(string(operation["id"], "id"))
+    if not (cell.vertex or cell.edge):
+        raise EditError("Only nodes and connections have colours")
+    return {"id": cell.id} if cell.update_style(color_values(cell, operation)) else None
 
 
 def connect(page, operation):
-    fields(operation, ("from", "to"), ("id", "label", "dashed"))
+    fields(operation, ("from", "to"), ("id", "label", "dashed", "from_side", "to_side"))
     source = page.vertex(string(operation["from"], "from"))
     target = page.vertex(string(operation["to"], "to"))
     default_id = re.sub(r"[^A-Za-z0-9_.-]", "_", f"edge-{source.id}-{target.id}")
@@ -429,6 +667,13 @@ def connect(page, operation):
     if type(dashed) is not bool:
         raise EditError("dashed must be a boolean")
     style = EDGE_STYLE + ("dashed=1;" if dashed else "")
+    for key, prefix in (("from_side", "exit"), ("to_side", "entry")):
+        if key in operation:
+            side = string(operation[key], key)
+            if side not in SIDES:
+                raise EditError(f"{key} must be one of {', '.join(SIDES)}")
+            x, y = SIDES[side]
+            style += f"{prefix}X={x};{prefix}Y={y};{prefix}Dx=0;{prefix}Dy=0;"
     cell = ET.Element("mxCell", id=cell_id, edge="1", parent=page.layer(),
                       source=source.id, target=target.id, style=style)
     ET.SubElement(cell, "mxGeometry", attrib={"as": "geometry", "relative": "1"})
@@ -449,16 +694,18 @@ def set_label(page, operation):
 def move_node(page, operation):
     fields(operation, ("id", "placement"))
     cell = page.vertex(string(operation["id"], "id"))
-    layer = cell.cell.get("parent")
+    container = cell.cell.get("parent")
     bounds = cell.bounds()
-    if bounds is None or not page.is_layer(layer):
-        raise EditError("Only nodes on a drawing layer can be moved")
+    parent = page.cells.get(container)
+    if bounds is None or not (page.is_layer(container) or (parent is not None and parent.group)):
+        raise EditError("Only nodes on a drawing layer or in a group can be moved")
     if not isinstance(operation["placement"], dict):
         raise EditError("placement must be an object")
-    x, y = page.placement(operation["placement"], bounds[2], bounds[3], moving=cell.id)
+    x, y = page.placement(operation["placement"], bounds[2], bounds[3], moving=cell.id, container=container)
     if (x, y) == bounds[:2]:
         return None
     position(cell.geometry(), x, y)
+    page.fit(container)
     return {"id": cell.id, "x": x, "y": y}
 
 
@@ -604,6 +851,7 @@ def add_sequence(page, operation):
 OPERATIONS = {
     "add_node": add_node, "connect": connect, "set_label": set_label,
     "move_node": move_node, "remove": remove, "add_sequence": add_sequence,
+    "add_group": add_group, "set_kind": set_kind, "set_color": set_color,
 }
 
 
@@ -737,19 +985,24 @@ def inspect(path, page_id=None, match=None, geometry=False, style=False):
 
 
 def apply(path, request):
-    if (not isinstance(request, dict) or not {"revision", "operations"} <= set(request)
+    if (not isinstance(request, dict) or "operations" not in request
             or not set(request) <= {"revision", "page", "operations"}):
-        raise EditError("Provide a JSON object with revision, operations and, for cell edits, page")
-    revision = string(request["revision"], "revision")
+        raise EditError("Provide a JSON object with operations, page for cell edits and an optional revision")
+    # Without a revision the batch applies to the file as it is now. Operations name cells by ID,
+    # so a batch whose cells were removed or renamed in the meantime still fails as a whole.
+    revision = string(request["revision"], "revision") if "revision" in request else None
     page_id = string(request["page"], "page") if "page" in request else None
     operations = request["operations"]
     if not isinstance(operations, list):
         raise EditError("operations must be an array")
     with file_lock(path):
         snapshot = current_snapshot(path)
+        if revision is None:
+            revision = snapshot["version"]
         require_revision(snapshot, revision)
         document = Document(snapshot["xml"])
         edited = {}
+        overlapping = {}
         changes = []
         for index, operation in enumerate(operations):
             try:
@@ -763,6 +1016,7 @@ def apply(path, request):
                         raise EditError("Name the page for cell operations")
                     if page_id not in edited:
                         edited[page_id] = document.model(page_id)
+                        overlapping[page_id] = edited[page_id].overlaps()
                     result = edited[page_id].apply(operation)
             except EditError as error:
                 error.details["operation"] = index
@@ -779,6 +1033,10 @@ def apply(path, request):
         result = {"revision": revision, "changes": changes}
         if page_id is not None:
             result["page"] = page_id
+        warnings = [{"overlap": list(pair), "page": key} for key, page in edited.items()
+                    for pair in sorted(page.overlaps() - overlapping[key])]
+        if warnings:
+            result["warnings"] = warnings[:20]
         return result
 
 

@@ -309,5 +309,188 @@ class EditTests(unittest.TestCase):
         self.assertEqual((replaced.exception.code, applied.exception.code), ("busy", "busy"))
         self.assertEqual(self.file.read_bytes(), self.original)
 
+    def nodes(self, *args):
+        return {node["id"]: node for node in self.cli("inspect", "--geometry", "--style", *args)["nodes"]}
+
+    def test_apply_without_revision_uses_the_current_file(self):
+        before = self.cli("inspect")
+        result = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "set_label", "id": "w2", "label": "Orders"}]})
+        self.assertEqual(result["changes"], [{"op": "set_label", "id": "w2"}])
+        self.assertEqual(self.cli("inspect")["revision"], result["revision"])
+        missing = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "set_label", "id": "gone", "label": "x"}]}, code=2)
+        self.assertEqual(missing["error"], "unknown_cell")
+
+    def test_set_kind_changes_shape_and_keeps_links(self):
+        before = self.cli("inspect")
+        self.batch(before, {"op": "add_node", "id": "q", "label": "Queue", "placement": {"x": 900, "y": 100}},
+                   {"op": "connect", "id": "q-link", "from": "w2", "to": "q"})
+        self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "set_kind", "id": "q", "kind": "database"}]})
+        node = self.nodes()["q"]
+        self.assertIn("shape=cylinder3", node["style"])
+        self.assertNotIn("rounded=1", node["style"])
+        self.assertIn("html=1", node["style"])
+        # 160x62 service at (900, 100) becomes a 150x88 database at the same corner.
+        self.assertEqual(node["bounds"], [900.0, 100.0, 150.0, 88.0])
+        self.assertEqual(node["label"], "Queue")
+        back = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "set_kind", "id": "q", "kind": "service"}]})
+        node = self.nodes()["q"]
+        self.assertNotIn("shape=cylinder3", node["style"])
+        self.assertEqual(node["bounds"], [900.0, 100.0, 160.0, 62.0])
+        self.assertTrue(any(edge["id"] == "q-link" for edge in self.cli("inspect")["edges"]))
+        same = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "set_kind", "id": "q", "kind": "service"}]})
+        self.assertEqual(same["changes"], [])
+        self.assertEqual(same["revision"], back["revision"])
+
+    def test_set_color_sets_named_and_hex_colours(self):
+        before = self.cli("inspect")
+        edge = before["edges"][0]["id"]
+        self.batch(before, {"op": "set_color", "id": "w2", "color": "green"},
+                   {"op": "set_color", "id": "lb", "fill": "#FFF", "stroke": "none", "text": "#123456"},
+                   {"op": "set_color", "id": edge, "color": "red"})
+        after = self.cli("inspect", "--style")
+        styles = {item["id"]: item["style"] for item in after["nodes"] + after["edges"]}
+        self.assertIn("fillColor=#DCFCE7;", styles["w2"])
+        self.assertIn("strokeColor=#16A34A;", styles["w2"])
+        self.assertEqual(styles["w2"].count("fillColor="), 1)
+        self.assertIn("fillColor=#FFF;", styles["lb"])
+        self.assertIn("strokeColor=none;", styles["lb"])
+        self.assertIn("fontColor=#123456;", styles["lb"])
+        self.assertIn("strokeColor=#DC2626;", styles[edge])
+        self.assertNotIn("fillColor", styles[edge])
+        for operation, message in (({"op": "set_color", "id": "w2", "fill": "green"}, "fill"),
+                                   ({"op": "set_color", "id": "w2", "color": "teal"}, "teal"),
+                                   ({"op": "set_color", "id": edge, "fill": "#FFF"}, "fill"),
+                                   ({"op": "set_color", "id": "w2"}, "Give")):
+            error = self.batch(after, operation, code=2)
+            self.assertIn(message, error["message"])
+
+    def test_connect_sides(self):
+        before = self.cli("inspect")
+        self.batch(before, {"op": "connect", "id": "side", "from": "w2", "to": "lb",
+                            "from_side": "right", "to_side": "top"})
+        style = next(e["style"] for e in self.cli("inspect", "--style")["edges"] if e["id"] == "side")
+        self.assertIn("exitX=1;exitY=0.5;", style)
+        self.assertIn("entryX=0.5;entryY=0;", style)
+        error = self.batch(self.cli("inspect"), {"op": "connect", "from": "w2", "to": "lb",
+                                                 "id": "bad", "from_side": "up"}, code=2)
+        self.assertIn("from_side", error["message"])
+
+    def test_groups_wrap_nodes_and_grow(self):
+        before = self.cli("inspect")
+        self.batch(before,
+                   {"op": "add_node", "id": "a", "label": "A", "placement": {"x": 1000, "y": 100}},
+                   {"op": "add_node", "id": "b", "label": "B", "placement": {"x": 1000, "y": 200}},
+                   {"op": "connect", "id": "a-w2", "from": "w2", "to": "a"},
+                   {"op": "add_group", "id": "workers", "label": "Workers", "children": ["a", "b"],
+                    "color": "gray"})
+        nodes = self.nodes()
+        gx, gy, gw, gh = nodes["workers"]["bounds"]
+        self.assertEqual((gx, gy), (1000, 100))
+        self.assertEqual(nodes["a"]["group"], "workers")
+        self.assertEqual(nodes["a"]["bounds"][:2], [edits.GROUP_PAD, edits.GROUP_HEADER])
+        self.assertIn("container=1", nodes["workers"]["style"])
+        self.assertNotIn("warnings", self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "set_label", "id": "a", "label": "A"}]}))
+        root = ET.parse(self.file).getroot().find(".//root")
+        order = [cell.get("id") for cell in root.iter("mxCell")]
+        self.assertLess(order.index("workers"), order.index("a"))
+
+        # A node placed next to a grouped node joins the group, which grows to fit it.
+        added = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "add_node", "id": "c", "label": "C", "placement": {"below": "b"}}]})
+        self.assertEqual(added["changes"][0]["parent"], "workers")
+        nodes = self.nodes()
+        cx, cy, cw, ch = nodes["c"]["bounds"]
+        self.assertEqual(nodes["c"]["group"], "workers")
+        self.assertGreaterEqual(nodes["workers"]["bounds"][3], cy + ch + edits.GROUP_PAD)
+
+        # Moving the group keeps the children in place inside it; a child can move within it.
+        self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "move_node", "id": "workers", "placement": {"x": 1200, "y": 400}},
+            {"op": "move_node", "id": "a", "placement": {"right": "b"}}]})
+        nodes = self.nodes()
+        self.assertEqual(nodes["workers"]["bounds"][:2], [1200.0, 400.0])
+        ax, ay, aw, ah = nodes["a"]["bounds"]
+        bx, by, bw, bh = nodes["b"]["bounds"]
+        self.assertGreaterEqual(ax, bx + bw + edits.GAP)
+        self.assertGreaterEqual(nodes["workers"]["bounds"][2], ax + aw + edits.GROUP_PAD)
+
+        error = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "add_group", "id": "mixed", "label": "Mixed", "children": ["a", "w2"]}]}, code=2)
+        self.assertIn("share one container", error["message"])
+        error = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "set_kind", "id": "workers", "kind": "service"}]}, code=2)
+        self.assertEqual(error["error"], "has_dependents")
+        self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "remove", "id": "workers", "cascade": True}]})
+        self.assertFalse({"workers", "a", "b", "c"} & set(self.nodes()))
+
+    def test_a_node_becomes_a_group_and_keeps_its_links(self):
+        before = self.cli("inspect")
+        links = [edge for edge in before["edges"] if "w2" in (edge["from"], edge["to"])]
+        self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "set_kind", "id": "w2", "kind": "group"},
+            {"op": "add_node", "id": "w2-1", "label": "Worker 1", "parent": "w2"},
+            {"op": "add_node", "id": "w2-2", "label": "Worker 2", "parent": "w2"}]})
+        nodes = self.nodes()
+        self.assertEqual(nodes["w2-1"]["bounds"][:2], [edits.GROUP_PAD, edits.GROUP_HEADER])
+        self.assertGreater(nodes["w2-2"]["bounds"][1], nodes["w2-1"]["bounds"][1])
+        x, y, w, h = nodes["w2"]["bounds"]
+        self.assertGreaterEqual(h, nodes["w2-2"]["bounds"][1] + nodes["w2-2"]["bounds"][3] + edits.GROUP_PAD)
+        after = [edge for edge in self.cli("inspect")["edges"] if "w2" in (edge["from"], edge["to"])]
+        self.assertEqual(after, links)
+        error = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "add_node", "id": "x", "label": "X", "parent": "lb"}]}, code=2)
+        self.assertIn("not a group", error["message"])
+
+
+    def test_apply_warns_about_new_overlaps_only(self):
+        before = self.cli("inspect", "--geometry")
+        w2 = next(node for node in before["nodes"] if node["id"] == "w2")
+        x, y, _, _ = w2["bounds"]
+        result = self.batch(before, {"op": "add_node", "id": "over", "label": "Over",
+                                     "placement": {"x": x + 10, "y": y + 10}})
+        self.assertEqual(result["warnings"], [{"overlap": ["over", "w2"], "page": before["page"]}])
+        result = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "set_label", "id": "over", "label": "Still over"}]})
+        self.assertNotIn("warnings", result)
+        sequence = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "add_sequence", "id": "seq", "placement": {"x": 2000, "y": 0},
+             "participants": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+             "messages": [{"from": "a", "to": "b", "label": "hi"}, {"divider": "Then"},
+                          {"note": "done"}]}]})
+        self.assertNotIn("warnings", sequence)
+
+
+    def test_growing_group_pushes_neighbours_instead_of_overlapping(self):
+        demo = self.file.with_name("demo.drawio")
+        demo.write_text('<mxfile><diagram id="p" name="P"><mxGraphModel><root><mxCell id="0"/>'
+                        '<mxCell id="1" parent="0"/></root></mxGraphModel></diagram></mxfile>')
+        self.file = demo
+        self.cli("apply", data={"page": "p", "operations": [
+            {"op": "add_node", "id": "api", "label": "API", "placement": {"x": 100, "y": 100}},
+            {"op": "add_node", "id": "db", "kind": "database", "label": "DB", "placement": {"right": "api"}},
+            {"op": "add_node", "id": "queue", "label": "Queue", "placement": {"below": "api"}},
+            {"op": "add_node", "id": "far", "label": "Far", "placement": {"x": 0, "y": 0}}]})
+        before = self.nodes()
+        result = self.cli("apply", data={"page": "p", "operations": [
+            {"op": "set_kind", "id": "api", "kind": "group"},
+            {"op": "add_node", "id": "w1", "label": "W1", "parent": "api"},
+            {"op": "add_node", "id": "w2", "label": "W2", "placement": {"below": "w1"}},
+            {"op": "add_node", "id": "w3", "label": "W3", "placement": {"right": "w1"}}]})
+        self.assertNotIn("warnings", result)
+        after = self.nodes()
+        self.assertEqual(after["api"]["bounds"][:2], before["api"]["bounds"][:2])
+        self.assertEqual(after["far"]["bounds"], before["far"]["bounds"])
+        ax, ay, aw, ah = after["api"]["bounds"]
+        self.assertGreaterEqual(after["db"]["bounds"][0], ax + aw)
+        self.assertGreaterEqual(after["queue"]["bounds"][1], ay + ah)
+
+
 if __name__ == "__main__":
     unittest.main()
