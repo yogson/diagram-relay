@@ -237,10 +237,12 @@ class Handler(BaseHTTPRequestHandler):
         if shot["png"] is not None:
             return self.reply(200, shot["png"], "image/png")
         messages = {"unknown_page": f"The diagram in the editor has no page {page!r}",
+                    "stale": "The editor tab does not show the latest file: it holds edits it could not save, "
+                             "or failed to update. Ask the user to reload the tab",
                     "timeout": "The editor tab did not answer in time. It may be loading, or in the background "
                                "of a browser that paused it"}
         error = shot["error"] or "failed"
-        self.reply(504 if error == "timeout" else 422,
+        self.reply({"timeout": 504, "stale": 409}.get(error, 422),
                    {"error": error, "message": messages.get(error, "The editor could not draw the page")})
 
     def do_POST(self):

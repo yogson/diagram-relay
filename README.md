@@ -59,6 +59,8 @@ Start a new session and ask for a live diagram, as in the Codex example above. C
 
 For small edits, the plugin can read a compact graph summary and send a batch of operations to the local file. You can use the [same JSON commands](CLI.md) from the terminal.
 
+`{"op": "layout"}` arranges a page in layers along its connections and routes the arrows around the nodes, so a diagram of boxes and arrows needs no coordinates.
+
 The agent does not see the picture, so every edit is checked: arrows that run through a node, labels that lie on one and overlapping nodes come back as warnings, and `python3 relay.py check FILE` lists them for the whole file. With the tab open, `python3 relay.py snapshot FILE` saves a PNG of a page, so the agent can look at what it drew.
 
 ## What happens on save
