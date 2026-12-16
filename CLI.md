@@ -10,7 +10,9 @@ python3 relay.py inspect examples/service.drawio --match w2
 
 Use `--match` to find labels or IDs and include their incident connections. Omit it for the full page. Use `--page PAGE_ID` to choose a page by ID. Add `--geometry` for bounds and parent IDs or `--style` for draw.io styles. The response includes the current `revision` and `page` fields.
 
-Add `--summary` instead to outline every page at once: each page lists its nodes as `label [id]`, with group members nested under their group, and counts its edges. Use it to pick up a diagram you have not seen yet.
+Add `--summary` instead to outline every page at once: each page lists its nodes as `label [id]` from top to bottom, then left to right, with group members nested under their group, and counts its edges. Add `--geometry` to end each entry with `@x,y widthxheight` in page coordinates, which shows columns and clusters on a board of notes. Use it to pick up a diagram you have not seen yet.
+
+Labels keep their line breaks. In HTML labels, paragraphs and list items become separate lines, and list items start with `- `. `--match` ignores line breaks.
 
 ## Find a recent diagram
 

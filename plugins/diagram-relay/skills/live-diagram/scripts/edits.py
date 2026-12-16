@@ -89,12 +89,25 @@ class LabelParser(HTMLParser):
         super().__init__()
         self.parts = []
 
+    # Sticky notes keep lists and paragraphs; reading them as one run of words loses the structure.
+    BLOCKS = {"p", "div", "ul", "ol", "li", "tr", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6"}
+
     def handle_data(self, data):
         self.parts.append(data)
 
     def handle_starttag(self, tag, attrs):
-        if tag in {"br", "p", "div"}:
-            self.parts.append(" ")
+        if tag == "br" or tag in self.BLOCKS:
+            self.parts.append("\n")
+        if tag == "li":
+            self.parts.append("- ")
+
+    def handle_endtag(self, tag):
+        if tag in self.BLOCKS:
+            self.parts.append("\n")
+
+
+def flat(label):
+    return " ".join(label.split()).casefold()
 
 
 def xml_root(source):
@@ -188,7 +201,8 @@ class Cell:
             parser = LabelParser()
             parser.feed(label)
             label = "".join(parser.parts)
-        return " ".join(label.split())
+        lines = (" ".join(line.split()) for line in label.splitlines())
+        return "\n".join(line for line in lines if line)
 
     def set_label(self, label):
         if "html=1" in self.cell.get("style", "").split(";"):
@@ -307,11 +321,12 @@ class Page:
         edges = [cell for cell in self.cells.values() if cell.edge]
         if match:
             needle = match.casefold()
-            nodes = [cell for cell in nodes if needle in cell.id.casefold() or needle in cell.label().casefold()]
+            # Labels keep line breaks; match across them as if they were spaces.
+            nodes = [cell for cell in nodes if needle in cell.id.casefold() or needle in flat(cell.label())]
             selected = {cell.id for cell in nodes}
             edges = [cell for cell in edges if cell.cell.get("source") in selected
                      or cell.cell.get("target") in selected or needle in cell.id.casefold()
-                     or needle in cell.label().casefold()]
+                     or needle in flat(cell.label())]
         node_data = []
         for cell in nodes:
             data = {"id": cell.id, "label": cell.label()}
@@ -334,15 +349,21 @@ class Page:
             edge_data.append(data)
         return {"nodes": node_data, "edges": edge_data}
 
-    def outline(self, limit):
-        """Nodes as a nested list of "label [id]" entries, containers holding their children."""
+    def outline(self, limit, geometry=False):
+        """Nodes as a nested list of "label [id]" entries in reading order, containers holding their children.
+
+        With geometry each entry ends with "@x,y wxh" in page coordinates, so columns and clusters show.
+        """
         children = {}
         for cell in self.cells.values():
             if cell.vertex:
                 children.setdefault(cell.cell.get("parent"), []).append(cell)
+        for siblings in children.values():
+            # Top to bottom, then left to right; nodes without a position keep their file order at the end.
+            siblings.sort(key=lambda cell: (0, cell.bounds()[1], cell.bounds()[0]) if cell.bounds() else (1, 0, 0))
         shown = 0
 
-        def entries(parent_id):
+        def entries(parent_id, origin=(0.0, 0.0)):
             nonlocal shown
             result = []
             for cell in children.get(parent_id, []):
@@ -350,7 +371,13 @@ class Page:
                     break
                 shown += 1
                 text = f"{cell.label() or '(no label)'} [{cell.id}]"
-                nested = entries(cell.id)
+                bounds = cell.bounds()
+                position = origin
+                if bounds is not None:
+                    position = (origin[0] + bounds[0], origin[1] + bounds[1])
+                    if geometry:
+                        text += f" @{position[0]:g},{position[1]:g} {bounds[2]:g}x{bounds[3]:g}"
+                nested = entries(cell.id, position)
                 result.append({text: nested} if nested else text)
             return result
 
@@ -1046,7 +1073,7 @@ def inspect(path, page_id=None, match=None, geometry=False, style=False):
     }
 
 
-def summary(path, limit=60):
+def summary(path, limit=60, geometry=False):
     """Every page at a glance, to pick up a diagram in a new session."""
     snapshot = read_snapshot(path)
     document = Document(snapshot["xml"])
@@ -1056,7 +1083,7 @@ def summary(path, limit=60):
         pages.append({
             "id": key, "name": item.get("name", key),
             "edges": sum(1 for cell in page.cells.values() if cell.edge),
-            "nodes": page.outline(limit),
+            "nodes": page.outline(limit, geometry),
         })
     return {"path": str(path), "revision": snapshot["version"], "pages": pages}
 
@@ -1167,7 +1194,8 @@ def main(argv=None):
     read.add_argument("--geometry", action="store_true", help="Include bounds and parent IDs")
     read.add_argument("--style", action="store_true", help="Include draw.io styles")
     read.add_argument("--summary", action="store_true",
-                      help="Outline every page: nodes nested in their groups, with edge counts")
+                      help="Outline every page: nodes in reading order nested in their groups, with edge counts; "
+                           "add --geometry for page positions")
     write = commands.add_parser("apply", help="Apply a JSON batch read from stdin")
     write.add_argument("diagram", type=Path)
     replace = commands.add_parser("replace", help="Replace the file with draw.io XML read from stdin")
@@ -1179,7 +1207,7 @@ def main(argv=None):
     try:
         path = args.diagram.expanduser().resolve(strict=True)
         if args.command == "inspect" and args.summary:
-            result = summary(path)
+            result = summary(path, geometry=args.geometry)
         elif args.command == "inspect":
             result = inspect(path, args.page, args.match, args.geometry, args.style)
         elif args.command == "apply":

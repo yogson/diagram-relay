@@ -121,7 +121,7 @@ class EditTests(unittest.TestCase):
         self.assertEqual(root.find("./diagram[@id='one']").text, payload)
         self.assertIsNotNone(root.find("./diagram[@id='two']/mxGraphModel"))
         result = self.cli("inspect", "--page", "two", "--geometry")
-        self.assertEqual(result["nodes"][0]["label"], "Changed & ready")
+        self.assertEqual(result["nodes"][0]["label"], "Changed\n& ready")
         self.assertEqual(result["nodes"][0]["bounds"], [95.125, 120, 30, 20])
 
     def test_busy_writes_leave_the_file_untouched(self):
@@ -652,6 +652,41 @@ class EditTests(unittest.TestCase):
         nodes = result["pages"][0]["nodes"]
         self.assertEqual(len(nodes), 4)
         self.assertRegex(nodes[-1], r"^\.\.\. [0-9]+ more nodes$")
+
+    def board(self):
+        self.file.write_text(
+            '<mxfile><diagram id="req" name="Requirements"><mxGraphModel><root>'
+            '<mxCell id="0"/><mxCell id="1" parent="0"/>'
+            '<mxCell id="later" value="Later" style="text;" vertex="1" parent="1">'
+            '<mxGeometry x="300" y="0" width="100" height="30" as="geometry"/></mxCell>'
+            '<mxCell id="pay" value="&lt;b&gt;Payments&lt;/b&gt;&lt;br&gt;via Stripe&lt;ul&gt;&lt;li&gt;cards&lt;/li&gt;'
+            '&lt;li&gt;refunds&lt;/li&gt;&lt;/ul&gt;" style="shape=note;html=1;" vertex="1" parent="1">'
+            '<mxGeometry x="0" y="40" width="160" height="80" as="geometry"/></mxCell>'
+            '<mxCell id="must" value="Must" style="text;" vertex="1" parent="1">'
+            '<mxGeometry x="0" y="0" width="100" height="30" as="geometry"/></mxCell>'
+            '<mxCell id="box" value="Ops" style="container=1;" vertex="1" parent="1">'
+            '<mxGeometry x="300" y="40" width="200" height="120" as="geometry"/></mxCell>'
+            '<mxCell id="sms" value="SMS alerts" style="shape=note;" vertex="1" parent="box">'
+            '<mxGeometry x="20" y="40" width="160" height="60" as="geometry"/></mxCell>'
+            '</root></mxGraphModel></diagram></mxfile>', encoding="utf-8")
+
+    def test_html_labels_keep_lines_and_list_items(self):
+        self.board()
+        nodes = {node["id"]: node["label"] for node in self.cli("inspect")["nodes"]}
+        self.assertEqual(nodes["pay"], "Payments\nvia Stripe\n- cards\n- refunds")
+        matched = self.cli("inspect", "--match", "via stripe - cards")["nodes"]
+        self.assertEqual([node["id"] for node in matched], ["pay"])
+
+    def test_summary_reads_top_to_bottom_and_shows_positions(self):
+        self.board()
+        plain = self.cli("inspect", "--summary")["pages"][0]["nodes"]
+        self.assertEqual(plain, ["Must [must]", "Later [later]",
+                                 "Payments\nvia Stripe\n- cards\n- refunds [pay]", {"Ops [box]": ["SMS alerts [sms]"]}])
+        placed = self.cli("inspect", "--summary", "--geometry")["pages"][0]["nodes"]
+        self.assertEqual(placed[0], "Must [must] @0,0 100x30")
+        # Grouped nodes report page coordinates, not ones relative to their group.
+        self.assertEqual(placed[3], {"Ops [box] @300,40 200x120": ["SMS alerts [sms] @320,80 160x60"]})
+
 
 if __name__ == "__main__":
     unittest.main()
