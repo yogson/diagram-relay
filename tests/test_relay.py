@@ -1,5 +1,8 @@
+import hashlib
 import json
 import os
+import shutil
+import urllib.request
 import signal
 from pathlib import Path
 import socket
@@ -238,6 +241,42 @@ class ResumeTests(unittest.TestCase):
 
     def test_remembered_port_is_bound_exclusively_on_windows(self):
         self.assertEqual(relay.Server.allow_reuse_address, os.name != "nt")
+
+
+
+class PluginUpdateTests(unittest.TestCase):
+    def setUp(self):
+        isolated_home(self)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.file = (self.root / "design.drawio").resolve()
+        self.file.write_bytes((ROOT / "examples/service.drawio").read_bytes())
+
+    def test_relay_keeps_saving_after_its_plugin_folder_is_removed(self):
+        # Codex deletes the previous plugin version when it updates the plugin during a session.
+        scripts = self.root / "plugin"
+        shutil.copytree(relay.ASSETS, scripts, ignore=shutil.ignore_patterns("__pycache__"))
+        proc = subprocess.Popen([sys.executable, str(scripts / "relay.py"), str(self.file), "--port", "0"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.terminate)
+        url = proc.stdout.readline().strip()
+        self.assertTrue(url.startswith("http://127.0.0.1:"), proc.stderr.read() if not url else url)
+        shutil.rmtree(scripts)
+        authority = url[len("http://"):].rstrip("/")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=10) as page:
+            self.assertIn(b"Diagram Relay", page.read())
+        original = self.file.read_bytes()
+        changed = original.replace("Воркер 2".encode(), b"Worker B")
+        self.assertNotEqual(changed, original)
+        request = urllib.request.Request(url + "save", data=changed, method="POST", headers={
+            "Host": authority, "Origin": "http://" + authority, "Content-Type": "application/xml",
+            "If-Match": '"%s"' % hashlib.sha256(original).hexdigest()})
+        with opener.open(request, timeout=10) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.file.read_bytes(), changed)
 
 
 if __name__ == "__main__":

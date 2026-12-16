@@ -93,8 +93,7 @@ class Server(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
-        from edits import EditError, replace_diagram
-
+        EditError, replace_diagram = self.server.edits
         if self.path != "/save":
             return self.send_error(404)
         if (self.headers.get("Host") != self.server.authority
@@ -139,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Origin", origin) != origin:
             return self.send_error(403)
         if self.path == "/":
-            data = (ASSETS / "viewer.html").read_bytes()
+            data = self.server.viewer
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Security-Policy",
@@ -219,6 +218,10 @@ def main():
     if server is None:
         parser.error(f"{error}. Try --port 0 to use an available port.")
     with server:
+        # Load everything the server serves now: a plugin update may delete this folder while it runs.
+        from edits import EditError, replace_diagram
+        server.edits = EditError, replace_diagram
+        server.viewer = (ASSETS / "viewer.html").read_bytes()
         server.diagram = path
         server.authority = f"127.0.0.1:{server.server_port}"
         url = f"http://{server.authority}/"
