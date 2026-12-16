@@ -80,6 +80,8 @@
   let verifyEdit = null  // An autosave that arrived while the merge result was being checked
   let shownXml = null
   let probe = null
+  // A picture of a page the relay asked for, so the agent can look at what it drew.
+  let shot = null
 
   function status() {
     let text
@@ -216,6 +218,35 @@
     send({action: "fit", border: 28, maxScale: 1.4})
   }
 
+  function answerShot(body, type) {
+    const {id} = shot
+    clearTimeout(shot.timer)
+    shot = null
+    fetch("/snapshot/" + id, {method: "POST", headers: {"Content-Type": type}, body}).catch(() => {})
+  }
+
+  function stepShot() {
+    // Take the picture once the editor shows the file as it is now.
+    if (!shot || shot.sent || !ready || !shown || pending || probe || verify || failed) return
+    if (latest && latest.version !== shown && !draft) return
+    // draw.io draws the first page unless told otherwise; it finds another page by the ID in the file.
+    const request = {action: "export", format: "png", scale: 1, border: 16, background: "#ffffff"}
+    if (shot.page === null) request.currentPage = true
+    else {
+      const list = pages(shownXml) || []
+      const index = list.findIndex(page => page.key === shot.page)
+      if (index === -1 && list.length !== 1) {
+        return answerShot(JSON.stringify({error: "unknown_page"}), "application/json")
+      }
+      if (index > 0 && list[index].id === null) {
+        return answerShot(JSON.stringify({error: "failed"}), "application/json")
+      }
+      if (index > 0) request.pageId = shot.page
+    }
+    shot.sent = true
+    send(request)
+  }
+
   function keepDeferred(merged) {
     // An edit made while a merge was in flight arrives as an autosave we could not apply yet.
     const xml = deferred
@@ -245,6 +276,7 @@
       watchdog = setTimeout(fail, 15000)
     }
     status()
+    stepShot()
   }
 
   function scheduleSave(delay = 120) {
@@ -317,7 +349,11 @@
     try { message = typeof event.data === "string" ? JSON.parse(event.data) : event.data }
     catch { return }
     if (!message) return
-    if (message.event === "init") {
+    if (message.event === "export" && shot?.sent && message.format === "png") {
+      if (typeof message.data === "string" && message.data.startsWith("data:image/png;base64,")) {
+        answerShot(message.data, "text/plain")
+      } else answerShot(JSON.stringify({error: "failed"}), "application/json")
+    } else if (message.event === "init") {
       clearTimeout(watchdog)
       ready = true
       failed = false
@@ -397,6 +433,7 @@
       if (target && !draft) showPage(target)
       update()
     }
+    stepShot()
   })
 
   const stream = new EventSource("/events")
@@ -411,6 +448,13 @@
     status()
   }
   stream.addEventListener("invalid", () => { invalid = true; status() })
+  stream.addEventListener("snapshot", event => {
+    const request = JSON.parse(event.data)
+    // The relay gives up after 20 seconds; drop the request then, so it cannot fire much later.
+    if (shot) clearTimeout(shot.timer)
+    shot = {id: request.id, page: request.page ?? null, sent: false, timer: setTimeout(() => { shot = null }, 20000)}
+    stepShot()
+  })
   stream.addEventListener("diagram", event => {
     const snapshot = JSON.parse(event.data)
     if (fileId && snapshot.file && snapshot.file !== fileId) {

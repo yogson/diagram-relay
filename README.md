@@ -59,6 +59,8 @@ Start a new session and ask for a live diagram, as in the Codex example above. C
 
 For small edits, the plugin can read a compact graph summary and send a batch of operations to the local file. You can use the [same JSON commands](CLI.md) from the terminal.
 
+The agent does not see the picture, so every edit is checked: arrows that run through a node, labels that lie on one and overlapping nodes come back as warnings, and `python3 relay.py check FILE` lists them for the whole file. With the tab open, `python3 relay.py snapshot FILE` saves a PNG of a page, so the agent can look at what it drew.
+
 ## What happens on save
 
 1. While the tab is connected, Python checks file metadata every 75 ms and reads the file on change. It checks XML structure and waits for recovery if an editor temporarily removes or truncates the file.
@@ -68,7 +70,7 @@ For small edits, the plugin can read a compact graph summary and send a batch of
 
 ## Data flow and limits
 
-The server binds to IPv4 loopback and serves one chosen file. Other processes on that machine can read the local stream. The page loads code from `https://embed.diagrams.net` and exchanges diagram XML with that frame using `postMessage`. The relay accepts autosave requests from its own page and checks the file revision before writing.
+The server binds to IPv4 loopback and serves one chosen file. Other processes on that machine can read the local stream. The page loads code from `https://embed.diagrams.net` and exchanges diagram XML with that frame using `postMessage`. The relay accepts autosave requests from its own page and checks the file revision before writing. A page picture is exported by the draw.io frame in the tab and saved by the relay on this machine.
 
 Use UTF-8 draw.io XML up to 16 MiB. The service checks the outer document structure. The embedded viewer handles compressed page payloads. The edit commands can read compressed pages and save the changed page as plain XML. Keep stable IDs, and use **Fit** after expanding a diagram beyond its original bounds. If the hosted viewer fails to load, check connectivity and choose **Retry**.
 

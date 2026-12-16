@@ -18,6 +18,7 @@ from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 import zlib
 
+import layout
 import registry
 from relay import MAX_BYTES, read_snapshot, validate_diagram
 
@@ -44,6 +45,7 @@ SHAPE_KEYS = {key.split("=")[0] for name, (style, _, _) in STYLES.items() if nam
 GROUP_KEYS = {key.split("=")[0] for key in STYLES["group"][0].split(";") if key}
 NOT_GROUPS = {"umlFrame", "umlLifeline"}  # Containers laid out by add_sequence.
 GROUP_PAD = 20
+PROBLEM_LIMIT = 20  # Layout problems listed in one response
 GROUP_HEADER = 40
 COLORS = {
     "blue": ("#DBEAFE", "#2563EB"), "green": ("#DCFCE7", "#16A34A"), "red": ("#FEE2E2", "#DC2626"),
@@ -1203,12 +1205,43 @@ def summary(path, limit=60, geometry=False, page_id=None):
         if page_id is not None and key != page_id:
             continue
         page = document.model(key)
-        pages.append({
+        entry = {
             "id": key, "name": item.get("name", key),
             "edges": sum(1 for cell in page.cells.values() if cell.edge),
             "nodes": page.outline(limit, geometry),
-        })
+        }
+        found = len(page_problems(page))
+        if found:
+            entry["problems"] = found  # `check` lists them.
+        pages.append(entry)
     return {"path": str(path), "revision": snapshot["version"], "pages": pages}
+
+
+def page_problems(page):
+    """What a reader would trip over on a page: overlapping nodes, arrows through nodes, labels on nodes."""
+    # A box drawn around other nodes, such as a panel behind them, is a backdrop, not an overlap.
+    pairs = [pair for pair in sorted(page.overlaps())
+             if not any(layout.contains(page.cells[a].bounds(), page.cells[b].bounds())
+                        for a, b in (pair, pair[::-1]))]
+    return [{"overlap": list(pair)} for pair in pairs] + layout.report(page, layout.problems(page))
+
+
+def check(path, page_id=None, limit=PROBLEM_LIMIT):
+    """List layout problems of every page, or of one page."""
+    snapshot = read_snapshot(path)
+    document = Document(snapshot["xml"])
+    if page_id is not None:
+        document.model(page_id)  # Names the known pages when the ID is wrong.
+    pages = []
+    for key, item in document.pages.items():
+        if page_id is not None and key != page_id:
+            continue
+        found = page_problems(document.model(key))
+        entry = {"id": key, "name": item.get("name", key), "problems": found[:limit]}
+        if len(found) > limit:
+            entry["more"] = len(found) - limit
+        pages.append(entry)
+    return {"revision": snapshot["version"], "clean": not any(page["problems"] for page in pages), "pages": pages}
 
 
 def apply(path, request):
@@ -1237,6 +1270,7 @@ def apply(path, request):
         document = Document(snapshot["xml"])
         edited = {}
         overlapping = {}
+        routed = {}
         changes = []
         for index, operation in enumerate(operations):
             try:
@@ -1256,6 +1290,7 @@ def apply(path, request):
                     if target not in edited:
                         edited[target] = document.model(target)
                         overlapping[target] = edited[target].overlaps()
+                        routed[target] = set(layout.problems(edited[target]))
                     result = edited[target].apply(operation)
             except EditError as error:
                 error.details["operation"] = index
@@ -1274,8 +1309,16 @@ def apply(path, request):
             result["page"] = page_id
         warnings = [{"overlap": list(pair), "page": key} for key, page in edited.items()
                     for pair in sorted(page.overlaps() - overlapping[key])]
+        for key, page in edited.items():
+            added = [item for item in layout.problems(page) if item not in routed[key]]
+            warnings += [{**entry, "page": key} for entry in layout.report(page, added)]
         if warnings:
-            result["warnings"] = warnings[:20]
+            result["warnings"] = warnings[:PROBLEM_LIMIT]
+        # Warnings name what this batch added. Say how much is wrong in all, so a quiet batch on a
+        # page with old problems does not read as a clean page.
+        total = sum(len(page_problems(page)) for page in edited.values())
+        if total:
+            result["problems"] = total
         return result
 
 
@@ -1380,6 +1423,10 @@ def main(argv=None):
     replace.add_argument("--revision", required=True, help="Revision from inspect before editing")
     replace.add_argument("--page", help="Replace or add only this page; stdin holds its <mxGraphModel>")
     replace.add_argument("--name", help="Page name, with --page")
+    checked = commands.add_parser("check", help="List arrows that run through nodes, labels on top of nodes "
+                                                "and overlapping nodes")
+    checked.add_argument("diagram", type=Path)
+    checked.add_argument("--page", help="Check only this page")
     past = commands.add_parser("history", help="List earlier versions kept for this file, newest first")
     past.add_argument("diagram", type=Path)
     past.add_argument("--all", action="store_true", help=f"List all {registry.HISTORY_LIMIT} kept versions")
@@ -1395,6 +1442,8 @@ def main(argv=None):
             result = summary(path, geometry=args.geometry, page_id=args.page)
         elif args.command == "inspect":
             result = inspect(path, args.page, args.match, args.geometry, args.style)
+        elif args.command == "check":
+            result = check(path, args.page)
         elif args.command == "apply":
             result = apply(path, json.load(sys.stdin))
         elif args.command == "history":
@@ -1408,12 +1457,20 @@ def main(argv=None):
             raise EditError("--name requires --page")
         else:
             result = replace_diagram(path, sys.stdin.buffer.read(MAX_BYTES + 1), args.revision)
+        if args.command == "replace":
+            # The page was written by hand, unseen: say what its layout got wrong.
+            found = [{**problem, "page": page["id"]} for page in check(path, args.page, MAX_BYTES)["pages"]
+                     for problem in page["problems"]]
+            if found:
+                result["warnings"] = found[:PROBLEM_LIMIT]
+                if len(found) > PROBLEM_LIMIT:
+                    result["more_warnings"] = len(found) - PROBLEM_LIMIT
     except (OSError, ValueError, ET.ParseError) as error:
         code = getattr(error, "code", "input_error")
         details = getattr(error, "details", {})
         print(json.dumps({"error": code, "message": str(error), **details}, ensure_ascii=False))
         return 2
-    if args.command not in ("inspect", "history"):
+    if args.command not in ("inspect", "history", "check"):
         registry.remember(path)
         # Tell the agent when the tab it opened no longer receives changes.
         number = registry.port(path)

@@ -14,6 +14,31 @@ Add `--summary` instead to outline every page at once: each page lists its nodes
 
 Labels keep their line breaks. In HTML labels, paragraphs and list items become separate lines, and list items start with `- `. `--match` ignores line breaks.
 
+## Check the layout
+
+```sh
+python3 relay.py check examples/service.drawio
+python3 relay.py check examples/service.drawio --page service-architecture
+```
+
+Lists what a reader would trip over on each page, for an agent that edits the file without seeing it. The response has `clean` and, per page, `problems`:
+
+- `{"edge": "e1", "from": "a", "to": "c", "crosses": ["b"]}`: the connection runs through node `b`.
+- `{"edge": "e1", "from": "a", "to": "c", "label_covers": ["b"]}`: its label lies on node `b`.
+- `{"overlap": ["a", "b"]}`: two nodes overlap. A box that fully contains another, such as a panel behind nodes, does not count.
+
+Each page lists up to 20 problems; `more` counts the rest. The command estimates the route of each connection from the node boxes, its `exitX`/`exitY` and `entryX`/`entryY` sides and its bend points: straight lines for plain connections, and for orthogonal ones a bend in the gap between nodes in a row or column, or one corner between nodes placed diagonally. It does not render the page, so treat a finding as a place to look. Groups and other boxes that hold nodes are not obstacles, and sequence diagrams made by `add_sequence` are skipped.
+
+`apply` reports the problems a batch added in `warnings`, and `replace` those of the page or file it wrote. `inspect --summary` adds a `problems` count to each page that has any.
+
+## Take a picture of a page
+
+```sh
+python3 relay.py snapshot examples/service.drawio --page service-architecture --out page.png
+```
+
+Saves a PNG of the page as the editor draws it, for an agent to look at, and prints `path`, `page` and `bytes` as JSON. Without `--page` it is the page the tab shows; without `--out` the file goes to `diagram-relay-snapshots` in the temporary folder. The relay passes the request to an open editor tab, which waits until it shows the latest file, exports the page and hands the picture back; the tab stays on the page it shows. A failure returns exit status 2 and a JSON error: `not_running` when no relay serves the file, `no_viewer` when no tab is open, `unknown_page`, or `timeout` when the tab does not answer within 20 seconds, for example while it loads.
+
 ## Find a recent diagram
 
 ```sh
@@ -59,7 +84,7 @@ Copy the page from that response into a file called `patch.json`.
 python3 relay.py apply examples/service.drawio < patch.json
 ```
 
-Without `revision` the batch applies to the file as it is now, and fails as a whole if a named cell is gone. Add `"revision"` from inspect or the last apply to reject the batch when the file changed at all. A batch with `remove` and `"cascade": true`, or with `remove_page`, needs `revision` and otherwise fails with `revision_required`. A successful response lists the changes and the new revision. A `warnings` array lists pairs of nodes that the batch made overlap. When the file's relay was started before and ended without Ctrl+C, the response adds `"relay": "stopped"`. A failed batch returns exit status 2 and a JSON error on stdout. An operation error includes its zero-based index in the batch. The file changes only after the whole batch succeeds.
+Without `revision` the batch applies to the file as it is now, and fails as a whole if a named cell is gone. Add `"revision"` from inspect or the last apply to reject the batch when the file changed at all. A batch with `remove` and `"cascade": true`, or with `remove_page`, needs `revision` and otherwise fails with `revision_required`. A successful response lists the changes and the new revision. A `warnings` array lists what the batch made worse: pairs of nodes that now overlap, and connections that now run through a node or whose label lies on one (see "Check the layout"). Problems the page already had are not repeated; `problems` counts all problems on the pages the batch touched, old and new. When the file's relay was started before and ended without Ctrl+C, the response adds `"relay": "stopped"`. A failed batch returns exit status 2 and a JSON error on stdout. An operation error includes its zero-based index in the batch. The file changes only after the whole batch succeeds.
 
 | Operation | Required fields | Optional fields |
 | --- | --- | --- |
@@ -109,7 +134,7 @@ Copy the revision from `inspect` before editing the XML. Pass the complete updat
 python3 relay.py replace examples/service.drawio --revision "$revision" < updated.drawio
 ```
 
-The command checks the revision and writes the document atomically. It returns the resulting revision as JSON.
+The command checks the revision and writes the document atomically. It returns the resulting revision as JSON, with the layout problems of what it wrote as `warnings` (up to 20, and `more_warnings` for the rest).
 
 To replace or add one page, pass that page's `<mxGraphModel>` and name the page. The other pages are kept.
 
