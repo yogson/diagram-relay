@@ -24,7 +24,7 @@ To continue a diagram in a new agent session, ask the agent to continue it. `pyt
 
 ## Use with Codex
 
-The optional [Codex plugin](plugins/diagram-relay) bundles the live-diagram skill and the same server. It teaches Codex to keep editing a single file across turns. Codex interprets the request, so the relay itself needs no model credentials.
+The optional [Codex plugin](plugins/diagram-relay) bundles the live-diagram skill and the same server. The skill is one short file for every session, with a `reference/` folder beside it that the agent reads only when its case comes up: writing draw.io XML, continuing or recovering a diagram, and trouble with the relay or the tab. It teaches Codex to keep editing a single file across turns. Codex interprets the request, so the relay itself needs no model credentials.
 
 Install the plugin with one line in a terminal.
 
@@ -36,7 +36,7 @@ Open a new local Codex chat and describe the diagram:
 
 > Use Diagram Relay to draw a load balancer, three workers, PostgreSQL and Redis. Show it live.
 
-In the same chat, say “Add a queue below the second worker.” The skill guides Codex to compose new diagrams and major layout changes in draw.io XML and use JSON commands for small edits. Both update the same open tab. See the [Codex plugin guide](https://developers.openai.com/codex/plugins/build).
+In the same chat, say “Add a queue below the second worker.” The skill guides Codex to build and edit diagrams with JSON commands, arrange them with `layout`, and write draw.io XML only for what the commands cannot draw. Both update the same open tab. See the [Codex plugin guide](https://developers.openai.com/codex/plugins/build).
 
 ## Use with Claude Code
 
@@ -59,7 +59,7 @@ Start a new session and ask for a live diagram, as in the Codex example above. C
 
 For small edits, the plugin can read a compact graph summary and send a batch of operations to the local file. You can use the [same JSON commands](CLI.md) from the terminal.
 
-`{"op": "layout"}` arranges a page in layers along its connections and routes the arrows around the nodes, so a diagram of boxes and arrows needs no coordinates.
+`{"op": "layout"}` arranges a page in layers along its connections and routes the arrows around the nodes, so a diagram of boxes and arrows needs no coordinates. Node kinds cover C4, flowcharts and state machines, `add_table` draws entities and classes, and `relation` on a connection draws crow's-foot and UML line ends.
 
 The agent does not see the picture, so every edit is checked: arrows that run through a node, labels that lie on one and overlapping nodes come back as warnings, and `python3 relay.py check FILE` lists them for the whole file. With the tab open, `python3 relay.py snapshot FILE` saves a PNG of a page, so the agent can look at what it drew.
 

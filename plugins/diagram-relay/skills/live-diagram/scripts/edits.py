@@ -44,6 +44,49 @@ SHAPE_KEYS = {key.split("=")[0] for name, (style, _, _) in STYLES.items() if nam
     "ellipse", "rhombus", "triangle", "hexagon", "cloud", "text", "perimeter", "size", "backgroundOutline",
     "arcSize", "shape", "rounded", "dashed"}
 GROUP_KEYS = {key.split("=")[0] for key in STYLES["group"][0].split(";") if key}
+# Kinds for the notations architects draw: C4, flowcharts, state machines, notes and titles.
+TEXT_KEYS = {"fontColor", "fontSize", "fontStyle", "align", "verticalAlign", "spacingLeft", "spacingTop"}
+NOTATION = {
+    "person": ("shape=mxgraph.c4.person2;fillColor=#08427B;strokeColor=#052E56;fontColor=#FFFFFF;", 200, 180),
+    "system": ("rounded=1;arcSize=10;fillColor=#1168BD;strokeColor=#0B4884;fontColor=#FFFFFF;", 240, 120),
+    "external": ("rounded=1;arcSize=10;fillColor=#8C8496;strokeColor=#736782;fontColor=#FFFFFF;", 240, 120),
+    "container": ("rounded=1;arcSize=10;fillColor=#438DD5;strokeColor=#3C7FC0;fontColor=#FFFFFF;", 240, 120),
+    "component": ("rounded=1;arcSize=10;fillColor=#85BBF0;strokeColor=#78A8D8;", 240, 120),
+    "process": ("rounded=0;fillColor=#DBEAFE;strokeColor=#2563EB;", 160, 62),
+    "decision": ("rhombus;fillColor=#FEF3C7;strokeColor=#B45309;", 170, 100),
+    "terminator": ("rounded=1;arcSize=50;fillColor=#DCFCE7;strokeColor=#16A34A;", 140, 50),
+    "state": ("rounded=1;arcSize=30;fillColor=#F1F5F9;strokeColor=#64748B;", 150, 56),
+    "initial": ("ellipse;fillColor=#172033;strokeColor=#172033;", 24, 24),
+    "final": ("ellipse;shape=endState;fillColor=#172033;strokeColor=#172033;", 28, 28),
+    "note": ("shape=note;size=14;fillColor=#FEF9C3;strokeColor=#CA8A04;align=left;verticalAlign=top;"
+             "spacingLeft=8;spacingTop=6;", 190, 90),
+    "text": ("text;fillColor=none;strokeColor=none;align=left;", 220, 30),
+    "title": ("text;fillColor=none;strokeColor=none;align=left;fontSize=20;fontStyle=1;", 480, 40),
+}
+STYLES.update(NOTATION)
+SHAPE_KEYS |= {part.partition("=")[0] for style, _, _ in NOTATION.values() for part in style.split(";")
+               if part and part.partition("=")[0] not in TEXT_KEYS}
+# The line under a name that says what a C4 element is; technology follows a colon.
+C4_TYPES = {"person": "Person", "system": "Software System", "external": "External System",
+            "container": "Container", "component": "Component"}
+TABLE_STYLE = ("verticalAlign=top;align=left;overflow=fill;html=1;whiteSpace=wrap;fillColor=#FFFFFF;"
+               "strokeColor=#64748B;fontColor=#172033;fontSize=12;strokeWidth=1.5;")
+TABLE_COLORS = {"table": ("#FFFFFF", "#64748B")}
+# What the ends of a connection mean: UML relations and crow's-foot cardinality.
+LINE_KEYS = ("startArrow", "startFill", "startSize", "endArrow", "endFill", "endSize")
+RELATIONS = {
+    "arrow": {"endArrow": "block", "endFill": 1},
+    "association": {"endArrow": "none"},
+    "inherits": {"endArrow": "block", "endFill": 0, "endSize": 14},
+    "implements": {"endArrow": "block", "endFill": 0, "endSize": 14, "dashed": 1},
+    "dependency": {"endArrow": "open", "endSize": 10, "dashed": 1},
+    "composition": {"startArrow": "diamondThin", "startFill": 1, "startSize": 16, "endArrow": "none"},
+    "aggregation": {"startArrow": "diamondThin", "startFill": 0, "startSize": 16, "endArrow": "none"},
+    "one-to-one": {"startArrow": "ERmandOne", "startSize": 10, "endArrow": "ERmandOne", "endSize": 10},
+    "one-to-many": {"startArrow": "ERmandOne", "startSize": 10, "endArrow": "ERzeroToMany", "endSize": 10},
+    "zero-or-one-to-many": {"startArrow": "ERzeroToOne", "startSize": 10, "endArrow": "ERzeroToMany", "endSize": 10},
+    "many-to-many": {"startArrow": "ERzeroToMany", "startSize": 10, "endArrow": "ERzeroToMany", "endSize": 10},
+}
 NOT_GROUPS = {"umlFrame", "umlLifeline"}  # Containers laid out by add_sequence.
 GROUP_PAD = 20
 PROBLEM_LIMIT = 20  # Layout problems listed in one response
@@ -278,6 +321,14 @@ class Cell:
         if label == previous and (self.label_owner is self.cell or self.label_key in self.element.attrib):
             return False
         self.label_owner.set(self.label_key, label)
+        return True
+
+    def set_html(self, html):
+        """Set a label that is already HTML, built by the relay itself."""
+        if html == self.label_owner.get(self.label_key, "") and (
+                self.label_owner is self.cell or self.label_key in self.element.attrib):
+            return False
+        self.label_owner.set(self.label_key, html)
         return True
 
     def style(self):
@@ -786,8 +837,32 @@ def node_kind(value):
     return kind
 
 
+def node_style(kind):
+    """A kind's style, then the defaults every node gets, except where the kind sets its own."""
+    style = STYLES[kind][0]
+    own = {part.partition("=")[0] for part in style.split(";") if part}
+    return style + "".join(part + ";" for part in CELL_STYLE.split(";")
+                           if part and part.partition("=")[0] not in own)
+
+
+def described(kind, label, technology, description):
+    """An HTML label of up to three lines: the name in bold, what the element is and its
+    technology in brackets, and a smaller line that says what it does."""
+    kind_name = C4_TYPES.get(kind)
+    if kind_name and technology:
+        kind_name += ": " + technology
+    lines = ["<b>" + escape(label, quote=False).replace("\n", "<br>") + "</b>"]
+    if kind_name or technology:
+        lines.append("[" + escape(kind_name or technology, quote=False) + "]")
+    if description:
+        lines.append('<font style="font-size: 11px">' + escape(description, quote=False).replace("\n", " ")
+                     + "</font>")
+    return "<br>".join(lines)
+
+
 def add_node(page, operation):
-    fields(operation, ("id", "label"), ("kind", "like", "placement", "parent", "color"))
+    fields(operation, ("id", "label"), ("kind", "like", "placement", "parent", "color", "technology",
+                                        "description"))
     cell_id = new_id(page, operation["id"])
     if "like" in operation:
         # A peer of an existing node takes its look and size, whatever drew that node.
@@ -799,8 +874,26 @@ def add_node(page, operation):
         style, (width, height) = model.cell.get("style", ""), model.bounds()[2:]
     else:
         kind = node_kind(operation.get("kind", "service"))
-        style, width, height = STYLES[kind]
-        style += CELL_STYLE
+        _, width, height = STYLES[kind]
+        style = node_style(kind)
+    label = label_value(operation["label"])
+    details = [label_value(operation[key]) if key in operation else "" for key in ("technology", "description")]
+    html = None
+    if any(details) or ("like" not in operation and kind in C4_TYPES):
+        html = described(None if "like" in operation else kind, label, *details)
+        # Room for the lines: a description wraps at the node's width.
+        wrapped = max(1, math.ceil(len(details[1]) * 6.2 / (width - 24))) if details[1] else 0
+        lines = label.count("\n") + 1 + bool(details[0] or kind in C4_TYPES if "like" not in operation
+                                              else details[0]) + wrapped
+        height = max(height, (120 if "like" not in operation and kind == "person" else 28) + 18 * lines)
+    if "like" not in operation and kind in ("note", "text", "title") and html is None:
+        # Free text takes the room it needs: as wide as its longest line, up to a limit, then wrapped.
+        size = 20 if kind == "title" else 14
+        glyph = size * (0.6 if kind == "title" else 0.52)
+        longest = max(len(line) for line in label.split("\n"))
+        width = min(max(120, math.ceil(longest * glyph) + 28), 640 if kind == "title" else 380)
+        wrapped = sum(max(1, math.ceil(len(line) * glyph / (width - 28))) for line in label.split("\n"))
+        height = max(height if kind != "note" else 50, math.ceil(wrapped * size * 1.3) + 18)
     anchor = page.anchor(operation.get("placement"))
     if "parent" in operation:
         container = page.vertex(string(operation["parent"], "parent"))
@@ -818,7 +911,10 @@ def add_node(page, operation):
                              attrib={"as": "geometry"})
     position(geometry, x, y)
     node = page.append(cell)
-    node.set_label(label_value(operation["label"]))
+    if html is not None and "html=1" in node.style():
+        node.set_html(html)
+    else:
+        node.set_label("\n".join([label] + [item for item in details if item]))
     if "color" in operation:
         node.update_style(color_values(node, {"color": operation["color"]}))
     page.fit(container)
@@ -847,7 +943,7 @@ def add_group(page, operation):
     y = min(b[1] for b in bounds)
     inner_width = max(b[0] + b[2] for b in bounds) - x
     inner_height = max(b[1] + b[3] for b in bounds) - y
-    cell = ET.Element("mxCell", id=group_id, vertex="1", parent=container, style=STYLES["group"][0] + CELL_STYLE)
+    cell = ET.Element("mxCell", id=group_id, vertex="1", parent=container, style=node_style("group"))
     geometry = ET.SubElement(cell, "mxGeometry", width=str(inner_width), height=str(inner_height),
                              attrib={"as": "geometry"})
     position(geometry, x, y)
@@ -884,7 +980,12 @@ def set_kind(page, operation):
     owned = SHAPE_KEYS | {part.partition("=")[0] for part in style.split(";") if part}
     if cell.group:
         owned |= GROUP_KEYS
-    kept = [part for part in cell.style() if part.partition("=")[0] not in owned]
+    # Text settings the node's present kind brought go with it, such as white text on a dark
+    # fill. Formatting the user added stays.
+    current = set(cell.style())
+    brought = {part for name, (old, _, _) in NOTATION.items() if set(filter(None, old.split(";"))) <= current
+               for part in old.split(";") if part.partition("=")[0] in TEXT_KEYS}
+    kept = [part for part in cell.style() if part.partition("=")[0] not in owned and part not in brought]
     changed = cell.set_style([part for part in style.split(";") if part] + kept)
     bounds = cell.bounds()
     defaults = {(float(w), float(h)) for _, w, h in STYLES.values()}
@@ -990,6 +1091,18 @@ def bend_points(value):
     return [(number(item["x"], "x"), number(item["y"], "y")) for item in value]
 
 
+def set_relation(cell, value):
+    """Give a connection the line ends of a UML relation or of a crow's-foot cardinality."""
+    name = string(value, "relation")
+    if name not in RELATIONS:
+        raise EditError(f"Unknown relation {name!r}", relations=list(RELATIONS))
+    before = cell.cell.get("style", "")
+    # A relation sets the whole line: one that is not dashed must not stay dashed from the last one.
+    cell.drop_style(set(LINE_KEYS) | {"dashed"})
+    cell.update_style(RELATIONS[name])
+    return cell.cell.get("style", "") != before
+
+
 def boolean(operation, key):
     if type(operation[key]) is not bool:
         raise EditError(f"{key} must be a boolean")
@@ -997,7 +1110,8 @@ def boolean(operation, key):
 
 
 def connect(page, operation):
-    fields(operation, ("from", "to"), ("id", "label", "dashed", "from_side", "to_side", "points"))
+    fields(operation, ("from", "to"), ("id", "label", "dashed", "from_side", "to_side", "points", "relation",
+                                       "technology"))
     source = page.vertex(string(operation["from"], "from"))
     target = page.vertex(string(operation["to"], "to"))
     default_id = re.sub(r"[^A-Za-z0-9_.-]", "_", f"edge-{source.id}-{target.id}")
@@ -1007,11 +1121,20 @@ def connect(page, operation):
              if key in operation]
     points = bend_points(operation["points"]) if "points" in operation else []
     label = label_value(operation.get("label", ""))
+    if "technology" in operation:
+        # C4 names what a relationship does and, in brackets, how.
+        label += ("\n" if label else "") + "[" + label_value(operation["technology"]) + "]"
+    if "relation" in operation and string(operation["relation"], "relation") not in RELATIONS:
+        raise EditError(f"Unknown relation {operation['relation']!r}", relations=list(RELATIONS))
     element = ET.Element("mxCell", id=cell_id, edge="1", parent=page.layer(),
                          source=source.id, target=target.id, style=EDGE_STYLE + ("dashed=1;" if dashed else ""))
     ET.SubElement(element, "mxGeometry", attrib={"as": "geometry", "relative": "1"})
     cell = page.append(element)
     cell.set_label(label)
+    if "relation" in operation:
+        set_relation(cell, operation["relation"])
+        if dashed:
+            cell.update_style({"dashed": 1})
     for prefix, point in sides:
         set_side(cell, prefix, point)
     set_points(page, cell, points)
@@ -1020,7 +1143,7 @@ def connect(page, operation):
 
 def set_edge(page, operation):
     """Change an existing connection in place: its ends, sides, bend points, line and label."""
-    options = ("from", "to", "label", "dashed", "from_side", "to_side", "points")
+    options = ("from", "to", "label", "dashed", "from_side", "to_side", "points", "relation")
     fields(operation, ("id",), options)
     cell = page.get(string(operation["id"], "id"))
     if not cell.edge:
@@ -1035,7 +1158,9 @@ def set_edge(page, operation):
                 cell.cell.set(end, node.id)
                 changed = True
     if "label" in operation:
-        changed = cell.set_label(label_value(operation["label"])) or changed
+        changed = cell.set_label(renamed(cell, label_value(operation["label"]))) or changed
+    if "relation" in operation:
+        changed = set_relation(cell, operation["relation"]) or changed
     if "dashed" in operation:
         if boolean(operation, "dashed"):
             changed = cell.update_style({"dashed": 1}) or changed
@@ -1049,12 +1174,21 @@ def set_edge(page, operation):
     return {"id": cell.id} if changed else None
 
 
+def renamed(cell, label):
+    """A one-line label for a cell whose second line says what it is, such as [Container: Go] or
+    [HTTPS], replaces the name and keeps that line and what follows it."""
+    lines = cell.label().split("\n")
+    if "\n" not in label and len(lines) > 1 and lines[1].startswith("[") and lines[1].endswith("]"):
+        return "\n".join([label] + lines[1:])
+    return label
+
+
 def set_label(page, operation):
     fields(operation, ("id", "label"))
     cell = page.get(string(operation["id"], "id"))
     if not (cell.vertex or cell.edge):
         raise EditError("Only nodes and connections have editable labels")
-    changed = cell.set_label(label_value(operation["label"]))
+    changed = cell.set_label(renamed(cell, label_value(operation["label"])))
     return {"id": cell.id} if changed else None
 
 
@@ -1097,6 +1231,79 @@ def remove(page, operation):
     for cell_id in removing:
         page.root.remove(page.cells.pop(cell_id).element)
     return {"id": cell.id, "removed": sorted(removing)}
+
+
+def table_html(title, rows):
+    """A name over a list of rows, as draw.io's own class shape writes it. "---" draws a line."""
+    parts = ['<p style="margin:0px;margin-top:6px;text-align:center;"><b>' + escape(title, quote=False) + "</b></p>",
+             '<hr size="1" style="border-style:solid;">']
+    for row in rows:
+        parts.append('<hr size="1" style="border-style:solid;">' if row == "---" else
+                     '<p style="margin:0px;margin-left:8px;margin-right:8px;">' + escape(row, quote=False) + "</p>")
+    return "".join(parts)
+
+
+def table_rows(value):
+    if not isinstance(value, list) or len(value) > 60 or not all(isinstance(row, str) for row in value):
+        raise EditError("rows must be an array of up to 60 strings")
+    return [label_value(row).replace("\n", " ") for row in value]
+
+
+def table_size(title, rows):
+    texts = [title] + [row for row in rows if row != "---"]
+    width = max(160, math.ceil(max(len(text) for text in texts) * 6.6 + 28))
+    return width, 36 + 17 * (len(texts) - 1) + 9 * rows.count("---") + 8
+
+
+def add_table(page, operation):
+    """A box with a name and rows: an entity with its columns, or a class with attributes and methods."""
+    fields(operation, ("id", "title", "rows"), ("placement", "parent", "color"))
+    cell_id = new_id(page, operation["id"])
+    title = label_value(string(operation["title"], "title")).replace("\n", " ")
+    rows = table_rows(operation["rows"])
+    width, height = table_size(title, rows)
+    anchor = page.anchor(operation.get("placement"))
+    if "parent" in operation:
+        container = page.vertex(string(operation["parent"], "parent"))
+        if not container.group:
+            raise EditError(f"{container.id!r} is not a group", id=container.id)
+        container = container.id
+    elif (anchor is not None and anchor.cell.get("parent") in page.cells
+          and page.cells[anchor.cell.get("parent")].group):
+        container = anchor.cell.get("parent")
+    else:
+        container = page.layer()
+    x, y = page.placement(operation.get("placement"), width, height, container=container)
+    cell = ET.Element("mxCell", id=cell_id, vertex="1", parent=container, style=TABLE_STYLE)
+    geometry = ET.SubElement(cell, "mxGeometry", width=f"{width:g}", height=f"{height:g}", attrib={"as": "geometry"})
+    position(geometry, x, y)
+    node = page.append(cell)
+    node.set_html(table_html(title, rows))
+    if "color" in operation:
+        node.update_style(color_values(node, {"color": operation["color"]}))
+    page.fit(container)
+    result = {"id": cell_id, "x": x, "y": y}
+    if not page.is_layer(container):
+        result["parent"] = container
+    return result
+
+
+def set_rows(page, operation):
+    """Replace the rows of a table, and its name when given. The box takes the size they need."""
+    fields(operation, ("id", "rows"), ("title",))
+    cell = page.vertex(string(operation["id"], "id"))
+    if cell.style_value("overflow") != "fill" or cell.bounds() is None:
+        raise EditError(f"{cell.id!r} is not a table made by add_table", id=cell.id)
+    title = (label_value(string(operation["title"], "title")) if "title" in operation
+             else (cell.label().splitlines() or [cell.id])[0]).replace("\n", " ")
+    rows = table_rows(operation["rows"])
+    changed = cell.set_html(table_html(title, rows))
+    width, height = table_size(title, rows)
+    width = max(width, cell.bounds()[2])  # A table the user widened stays wide.
+    if (width, height) != cell.bounds()[2:]:
+        page.grow(cell, width, height)
+        changed = True
+    return {"id": cell.id} if changed else None
 
 
 def label_width(cell):
@@ -1182,6 +1389,19 @@ def arrange_scope(page, direction, group):
             along = sum(tops[other][3 if vertical else 2] + arrange.NODE_GAP for other in before)
             positions[key] = (line * across, along) if vertical else (along, line * across)
     else:
+        # A title was there first, and the nodes were dropped to its right. The diagram belongs
+        # under it, starting at its left edge.
+        headings = [box for key, box in tops.items() if key not in positions
+                    and page.cells[key].cell.get("style", "").startswith("text")]
+        left, top = min(x for x, y in positions.values()), min(y for x, y in positions.values())
+        above = [box for box in headings if box[1] <= top + 1]
+        if group is None and above:
+            heading = min(above, key=lambda box: (box[1], box[0]))
+            dx = heading[0] - left
+            dy = max(0.0, max(box[1] + box[3] for box in above) + GROUP_GAP - top)
+            positions = {key: (x + dx, y + dy) for key, (x, y) in positions.items()}
+            for route in routes.values():
+                route["points"] = [(x + dx, y + dy) for x, y in route["points"]]
         # Nodes without connections keep their place, moving only as far as the arranged part grew
         # or shrank past them: a legend below stays below.
         old = [tops[key] for key in positions]
@@ -1472,7 +1692,7 @@ OPERATIONS = {
     "add_node": add_node, "connect": connect, "set_label": set_label,
     "move_node": move_node, "remove": remove, "add_sequence": add_sequence,
     "add_group": add_group, "set_kind": set_kind, "set_color": set_color,
-    "set_edge": set_edge, "layout": arrange_nodes,
+    "set_edge": set_edge, "layout": arrange_nodes, "add_table": add_table, "set_rows": set_rows,
 }
 
 
