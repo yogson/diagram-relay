@@ -1,6 +1,6 @@
 {
   "name": "diagram-relay",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Open a draw.io editor for one local file and see changes from the conversation live.",
   "author": {
     "name": "yogson",

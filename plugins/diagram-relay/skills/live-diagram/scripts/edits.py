@@ -64,7 +64,12 @@ SEQ_ROW = 44
 SEQ_LIFELINE_WIDTH = 140
 SEQ_MAX_ITEMS = 200
 SEQ_MAX_PARTICIPANTS = 12
-SEQ_RESERVED = re.compile(r"(msg|divider|note)-[0-9]+")  # IDs of generated rows
+SEQ_RESERVED = re.compile(r"(msg|divider|note|frag)-[0-9]+(-.*)?")  # IDs of generated rows
+SEQ_FRAGMENTS = {"alt", "opt", "loop", "par", "break", "critical"}
+SEQ_ELSE_FRAGMENTS = {"alt", "par"}  # Fragments with more than one section
+SEQ_MAX_DEPTH = 3
+SEQ_FRAGMENT_INSET = 10
+SEQ_FRAGMENT_END = 16
 FRAME_STYLE = ("shape=umlFrame;whiteSpace=wrap;html=1;container=1;collapsible=0;recursiveResize=0;"
                "fillColor=none;strokeColor=#64748B;fontColor=#172033;fontSize=13;fontStyle=1;height=30;")
 LIFELINE_STYLE = ("shape=umlLifeline;perimeter=lifelinePerimeter;whiteSpace=wrap;html=1;container=1;"
@@ -75,6 +80,11 @@ DIVIDER_STYLE = ("text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;sp
                  "fontStyle=1;fontSize=12;fontColor=#172033;fillColor=#F1F5F9;strokeColor=none;")
 NOTE_STYLE = ("text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacingLeft=10;"
               "fontStyle=2;fontSize=12;fontColor=#475569;strokeColor=none;fillColor=none;")
+FRAGMENT_STYLE = ("shape=umlFrame;whiteSpace=wrap;html=1;fillColor=none;strokeColor=#64748B;fontColor=#172033;"
+                  "fontSize=12;fontStyle=1;width=60;height=20;")
+CONDITION_STYLE = ("text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacingLeft=4;"
+                   "fontSize=12;fontColor=#334155;strokeColor=none;fillColor=none;")
+SECTION_STYLE = "line;html=1;dashed=1;strokeWidth=1;strokeColor=#64748B;fillColor=none;"
 
 
 class EditError(ValueError):
@@ -437,11 +447,15 @@ class Page:
         return nearest_slot(direction, bounds, (width, height), obstacles, GROUP_GAP if nested else GAP)
 
     def overlaps(self):
-        """Pairs of sibling nodes whose boxes intersect. Text and lifelines overlap by design."""
+        """Pairs of sibling nodes whose boxes intersect. Text, and everything inside a sequence
+        frame (lifelines, fragments), overlap by design."""
         boxes = {}
         for cell in self.cells.values():
             style = cell.cell.get("style", "")
-            if cell.vertex and cell.bounds() is not None and not style.startswith("text")                     and "shape=umlLifeline" not in style:
+            parent = self.cells.get(cell.cell.get("parent"))
+            in_sequence = parent is not None and "shape=umlFrame" in parent.cell.get("style", "")
+            if (cell.vertex and cell.bounds() is not None and not style.startswith("text")
+                    and "shape=umlLifeline" not in style and not in_sequence):
                 boxes.setdefault(cell.cell.get("parent"), []).append((cell.id, cell.bounds()))
         pairs = set()
         for siblings in boxes.values():
@@ -857,14 +871,10 @@ def add_sequence(page, operation):
 
     rows = []
     span_width = 0
-    for index, item in enumerate(items):
-        if not isinstance(item, dict):
-            raise EditError("Each message must be an object", item=index)
-        if "divider" in item or "note" in item:
-            kind = "divider" if "divider" in item else "note"
-            fields(item, (kind,))
-            rows.append((kind, label_value(item[kind])))
-            continue
+    fragments = 0
+
+    def message(item, index):
+        nonlocal span_width
         fields(item, ("from", "to"), ("label", "reply"))
         ends = []
         for end in ("from", "to"):
@@ -878,10 +888,88 @@ def add_sequence(page, operation):
         span = max(1, abs(lanes[ends[0]] - lanes[ends[1]]))
         span_width = max(span_width, (len(label) * 7 + 48) / span)
 
+    def guard(text):
+        """A condition reads as [condition], the UML way."""
+        text = label_value(text)
+        return text if not text or text.startswith("[") else f"[{text}]"
+
+    def fragment(item, index, depth):
+        nonlocal fragments, span_width
+        fields(item, ("fragment", "messages"), ("label", "else"))
+        kind = string(item["fragment"], "fragment")
+        if kind not in SEQ_FRAGMENTS:
+            raise EditError(f"fragment must be one of {sorted(SEQ_FRAGMENTS)}", item=index)
+        if depth >= SEQ_MAX_DEPTH:
+            raise EditError(f"Fragments nest at most {SEQ_MAX_DEPTH} deep", item=index)
+        sections = item.get("else", [])
+        if not isinstance(sections, list) or (sections and kind not in SEQ_ELSE_FRAGMENTS):
+            raise EditError(f"else is a list of sections, only for {sorted(SEQ_ELSE_FRAGMENTS)}", item=index)
+        fragments += 1
+        number = fragments
+        label = guard(item.get("label", ""))
+        span_width = max(span_width, (len(label) * 7 + 100 + 2 * depth * SEQ_FRAGMENT_INSET)
+                         / max(1, len(lanes) - 1))
+        rows.append(("fragment", (number, kind, label, depth)))
+        flatten(item["messages"], index, depth + 1)
+        for part, section in enumerate(sections, 1):
+            if not isinstance(section, dict):
+                raise EditError("Each else section must be an object", item=index)
+            fields(section, ("messages",), ("label",))
+            rows.append(("else", (number, part, guard(section.get("label", "")))))
+            flatten(section["messages"], index, depth + 1)
+        rows.append(("end", number))
+
+    def flatten(entries, top, depth):
+        if not isinstance(entries, list) or not entries:
+            raise EditError("messages must be a non-empty array", item=top)
+        for position_, item in enumerate(entries):
+            index = position_ if depth == 0 else top
+            if not isinstance(item, dict):
+                raise EditError("Each message must be an object", item=index)
+            if "fragment" in item:
+                fragment(item, index, depth)
+            elif "divider" in item or "note" in item:
+                kind = "divider" if "divider" in item else "note"
+                fields(item, (kind,))
+                rows.append((kind, label_value(item[kind])))
+            else:
+                message(item, index)
+            if len(rows) > SEQ_MAX_ITEMS * 2:
+                raise EditError(f"A sequence holds at most {SEQ_MAX_ITEMS} rows", item=index)
+
+    flatten(items, 0, 0)
+
     spacing = round(min(400, max(200, span_width)))
     width = 2 * SEQ_PAD + (len(lanes) - 1) * spacing + SEQ_LIFELINE_WIDTH
-    body = sum(SEQ_ROW + (20 if kind == "message" and value[0] == value[1] else 0) for kind, value in rows)
-    lifeline_height = SEQ_HEADER + SEQ_ROW // 2 + body + SEQ_ROW // 2
+
+    # Lay out every row first: fragment boxes go in before the arrows so the arrows stay on top.
+    layout = []
+    boxes = {}
+    open_boxes = []
+    row_y = SEQ_TOP + SEQ_HEADER + SEQ_ROW // 2
+    for kind, value in rows:
+        if kind == "message":
+            end_y = row_y + 20 if value[0] == value[1] else row_y
+            layout.append((kind, value, row_y, end_y))
+            row_y = end_y + SEQ_ROW
+        elif kind == "fragment":
+            number, fragment_kind, label, depth = value
+            boxes[number] = {"kind": fragment_kind, "label": label, "depth": depth,
+                             "top": row_y - SEQ_ROW // 2 + 6, "sections": []}
+            open_boxes.append(number)
+            row_y += SEQ_ROW
+        elif kind == "else":
+            number, part, label = value
+            boxes[number]["sections"].append((part, label, row_y - SEQ_ROW // 2 + 6))
+            row_y += SEQ_ROW
+        elif kind == "end":
+            box = boxes[open_boxes.pop()]
+            box["bottom"] = row_y - SEQ_ROW // 2 + 2
+            row_y += SEQ_FRAGMENT_END
+        else:
+            layout.append((kind, value, row_y, row_y))
+            row_y += SEQ_ROW
+    lifeline_height = row_y - SEQ_TOP
     height = SEQ_TOP + lifeline_height + SEQ_PAD
     x, y = page.placement(operation.get("placement"), width, height)
 
@@ -911,16 +999,25 @@ def add_sequence(page, operation):
     def fraction(row_y):
         return round((row_y - SEQ_TOP) / lifeline_height, 4)
 
-    row_y = SEQ_TOP + SEQ_HEADER + SEQ_ROW // 2
-    for row, (kind, value) in enumerate(rows, 1):
+    for number, box in boxes.items():
+        inset = 8 + box["depth"] * SEQ_FRAGMENT_INSET
+        box_width = width - 2 * inset
+        box_id = f"{frame_id}.frag-{number}"
+        child(box_id, FRAGMENT_STYLE, inset, box["top"], box_width, box["bottom"] - box["top"], box["kind"])
+        if box["label"]:
+            child(f"{box_id}-label", CONDITION_STYLE, inset + 64, box["top"], box_width - 72, 20, box["label"])
+        for part, label, line_y in box["sections"]:
+            child(f"{box_id}-else-{part}", SECTION_STYLE, inset, line_y - 4, box_width, 8, "")
+            child(f"{box_id}-else-{part}-label", CONDITION_STYLE, inset + 4, line_y + 2, box_width - 8, 20,
+                  label or "[else]")
+
+    for row, (kind, value, row_y, end_y) in enumerate(layout, 1):
         if kind != "message":
             style = DIVIDER_STYLE if kind == "divider" else NOTE_STYLE
             child(f"{frame_id}.{kind}-{row}", style, 8, row_y - 14, width - 16, 28, value)
-            row_y += SEQ_ROW
             continue
         source, target, label, reply = value
         style = MESSAGE_STYLE + ("dashed=1;endArrow=open;endFill=0;" if reply else "endArrow=block;endFill=1;")
-        end_y = row_y + 20 if source == target else row_y
         style += f"exitX=0.5;exitY={fraction(row_y)};entryX=0.5;entryY={fraction(end_y)};"
         if source == target:
             style += "align=left;spacingLeft=4;verticalAlign=middle;"
@@ -932,7 +1029,6 @@ def add_sequence(page, operation):
             for point_y in (row_y, end_y):
                 ET.SubElement(points, "mxPoint", x=str(centers[source] + 48), y=str(point_y))
         page.append(edge).set_label(label)
-        row_y = end_y + SEQ_ROW
     return {"id": frame_id, "x": x, "y": y, "width": width, "height": height}
 
 
