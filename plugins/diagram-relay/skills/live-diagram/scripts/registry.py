@@ -10,6 +10,7 @@ from xml.etree import ElementTree as ET
 
 LIMIT = 50
 STATUS_TIMEOUT = 0.5
+HISTORY_LIMIT = 50  # Earlier versions kept per file, editor autosaves included
 
 
 def home():
@@ -69,6 +70,41 @@ def remember(path, **fields):
 def port(path):
     value = entry(path).get("port")
     return value if isinstance(value, int) and 0 < value <= 65535 else None
+
+
+def history_dir(path):
+    import hashlib
+
+    return home() / "history" / hashlib.sha256(str(path).encode()).hexdigest()[:16]
+
+
+def keep_version(path, revision, data):
+    """Keep the version a write is about to replace, so it can be restored. Best effort."""
+    try:
+        directory = history_dir(path)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (directory / "path.txt").write_text(str(path), encoding="utf-8")
+        kept = sorted(directory.glob("*.drawio"))
+        if kept and kept[-1].stem.endswith(revision):
+            return
+        name = f"{time.time_ns() // 1_000_000:013d}-{revision}.drawio"
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".", delete=False) as out:
+            out.write(data)
+        os.replace(out.name, directory / name)
+        for old in sorted(directory.glob("*.drawio"))[:-HISTORY_LIMIT]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def versions(path):
+    """Kept versions of a file, newest first: (revision, saved in ms, file)."""
+    found = []
+    for item in sorted(history_dir(path).glob("*.drawio"), reverse=True):
+        saved, _, revision = item.stem.partition("-")
+        if saved.isdigit() and len(revision) == 64:
+            found.append((revision, int(saved), item))
+    return found
 
 
 def status(number, touch=False):

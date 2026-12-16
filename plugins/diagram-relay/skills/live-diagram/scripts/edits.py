@@ -1138,7 +1138,10 @@ def atomic_save(path, data, revision):
             out.flush()
             os.fsync(out.fileno())
         name.chmod(stat.S_IMODE(path.stat().st_mode))
-        require_revision(current_snapshot(path), revision)
+        snapshot = current_snapshot(path)
+        require_revision(snapshot, revision)
+        # Keep what this write replaces: a page deleted by accident can then be restored.
+        registry.keep_version(path, snapshot["version"], snapshot["xml"].encode("utf-8"))
         name.replace(path)
         return hashlib.sha256(data).hexdigest()
     finally:
@@ -1243,12 +1246,17 @@ def apply(path, request):
                     if name == "remove_page":
                         edited.pop(operation["id"], None)
                 else:
-                    if page_id is None:
+                    # An operation may name its own page, such as one add_page created in this batch.
+                    target = page_id
+                    if isinstance(operation, dict) and "page" in operation:
+                        target = string(operation["page"], "page")
+                        operation = {key: value for key, value in operation.items() if key != "page"}
+                    if target is None:
                         raise EditError("Name the page for cell operations")
-                    if page_id not in edited:
-                        edited[page_id] = document.model(page_id)
-                        overlapping[page_id] = edited[page_id].overlaps()
-                    result = edited[page_id].apply(operation)
+                    if target not in edited:
+                        edited[target] = document.model(target)
+                        overlapping[target] = edited[target].overlaps()
+                    result = edited[target].apply(operation)
             except EditError as error:
                 error.details["operation"] = index
                 raise
@@ -1304,6 +1312,53 @@ def replace_page(path, data, revision, page_id, name=None):
         return {"revision": atomic_save(path, output, revision), "page": page_id}
 
 
+def page_outline(document):
+    outline = []
+    for key, item in document.pages.items():
+        try:
+            nodes = sum(1 for cell in document.model(key).cells.values() if cell.vertex)
+        except (EditError, ET.ParseError, ValueError):
+            nodes = None
+        outline.append({"id": key, "name": item.get("name", key), "nodes": nodes})
+    return outline
+
+
+def history(path, limit=20):
+    """Earlier versions of the file, newest first, with their pages and node counts."""
+    import time
+
+    found = []
+    for revision, saved, item in registry.versions(path)[:limit]:
+        try:
+            outline = page_outline(Document(item.read_text(encoding="utf-8")))
+        except (OSError, ValueError, ET.ParseError):
+            continue
+        found.append({"revision": revision,
+                      "saved": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(saved / 1000)),
+                      "pages": outline})
+    return {"current": read_snapshot(path)["version"], "versions": found}
+
+
+def restore(path, source, revision, page_id=None):
+    """Bring back an earlier version, or one page of it, as a new write against the current revision."""
+    source = string(source, "from").lower()
+    matches = [item for key, _, item in registry.versions(path) if key.startswith(source)]
+    if len(source) < 8 or len({item.stem for item in matches}) != 1:
+        raise EditError("Name one kept version: --from takes a revision, or at least 8 of its first characters, "
+                        "from history", "unknown_version")
+    data = matches[0].read_bytes()
+    if page_id is None:
+        return {**replace_diagram(path, data, revision), "restored": matches[0].stem.partition("-")[2]}
+    document = Document(data.decode("utf-8-sig"))
+    if page_id not in document.pages:
+        raise EditError(f"That version has no page {page_id!r}", "unknown_page",
+                        pages=[key for key in document.pages])
+    model = document.model(page_id).model
+    output = replace_page(path, ET.tostring(model, encoding="utf-8"), revision, page_id,
+                          document.pages[page_id].get("name"))
+    return {**output, "restored": matches[0].stem.partition("-")[2]}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1323,6 +1378,14 @@ def main(argv=None):
     replace.add_argument("--revision", required=True, help="Revision from inspect before editing")
     replace.add_argument("--page", help="Replace or add only this page; stdin holds its <mxGraphModel>")
     replace.add_argument("--name", help="Page name, with --page")
+    past = commands.add_parser("history", help="List earlier versions kept for this file, newest first")
+    past.add_argument("diagram", type=Path)
+    past.add_argument("--all", action="store_true", help=f"List all {registry.HISTORY_LIMIT} kept versions")
+    back = commands.add_parser("restore", help="Restore an earlier version, or one page of it")
+    back.add_argument("diagram", type=Path)
+    back.add_argument("--from", dest="source", required=True, help="Revision of the kept version, from history")
+    back.add_argument("--revision", required=True, help="Current revision, from history or inspect")
+    back.add_argument("--page", help="Restore only this page and keep the others as they are")
     args = parser.parse_args(argv)
     try:
         path = args.diagram.expanduser().resolve(strict=True)
@@ -1332,6 +1395,10 @@ def main(argv=None):
             result = inspect(path, args.page, args.match, args.geometry, args.style)
         elif args.command == "apply":
             result = apply(path, json.load(sys.stdin))
+        elif args.command == "history":
+            result = history(path, registry.HISTORY_LIMIT if args.all else 20)
+        elif args.command == "restore":
+            result = restore(path, args.source, args.revision, args.page)
         elif args.page is not None:
             result = replace_page(path, sys.stdin.buffer.read(MAX_BYTES + 1), args.revision,
                                   args.page, args.name)
@@ -1344,7 +1411,7 @@ def main(argv=None):
         details = getattr(error, "details", {})
         print(json.dumps({"error": code, "message": str(error), **details}, ensure_ascii=False))
         return 2
-    if args.command != "inspect":
+    if args.command not in ("inspect", "history"):
         registry.remember(path)
         # Tell the agent when the tab it opened no longer receives changes.
         number = registry.port(path)

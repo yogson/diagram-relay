@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from urllib.parse import quote
@@ -390,6 +391,55 @@ class EditTests(unittest.TestCase):
 
         self.assertEqual(overlaps(""), {("p", "q")})  # Nodes a user put in a UML frame
         self.assertEqual(overlaps("box."), set())  # Cells add_sequence laid out in its frame
+
+    def test_history_restores_a_page_deleted_by_accident(self):
+        start = self.cli("inspect")
+        pages = self.cli("apply", data={"revision": start["revision"], "operations": [
+            {"op": "add_page", "id": "flow", "name": "Flow"},
+            {"op": "add_node", "page": "flow", "id": "a", "label": "A", "placement": {"x": 0, "y": 0}},
+            {"op": "add_node", "page": "flow", "id": "b", "label": "B", "placement": {"right": "a"}}]})
+        self.assertEqual(len(pages["changes"]), 3)
+        kept = self.cli("history")
+        self.assertEqual(kept["current"], pages["revision"])
+        self.assertEqual(kept["versions"][0]["revision"], start["revision"])
+
+        # Someone empties the page in the editor, and the main page changes after that.
+        emptied = self.replace_page(pages["revision"], '<mxGraphModel><root><mxCell id="0"/>'
+                                    '<mxCell id="1" parent="0"/></root></mxGraphModel>', "--page", "flow")
+        later = self.cli("apply", data={"page": start["page"], "revision": emptied["revision"],
+                                        "operations": [{"op": "set_label", "id": "w2", "label": "Orders"}]})
+        versions = self.cli("history")["versions"]
+        full = next(item for item in versions if item["revision"] == pages["revision"])
+        self.assertEqual({page["id"]: page["nodes"] for page in full["pages"]}["flow"], 2)
+
+        restored = self.cli("restore", "--from", pages["revision"][:10], "--revision", later["revision"],
+                            "--page", "flow")
+        self.assertEqual(restored["restored"], pages["revision"])
+        summary = self.cli("inspect", "--summary")
+        outline = {page["id"]: page for page in summary["pages"]}
+        self.assertEqual(sorted(outline["flow"]["nodes"]), ["A [a]", "B [b]"])
+        self.assertIn("Orders [w2]", json.dumps(outline[start["page"]]["nodes"], ensure_ascii=False))
+        # The restore itself is kept, so it can be undone the same way.
+        self.assertEqual(self.cli("history")["versions"][0]["revision"], later["revision"])
+
+    def test_restore_checks_the_version_and_the_current_revision(self):
+        start = self.cli("inspect")
+        changed = self.batch(start, {"op": "set_label", "id": "w2", "label": "Orders"})
+        error = self.cli("restore", "--from", "0123456789", "--revision", changed["revision"], code=2)
+        self.assertEqual(error["error"], "unknown_version")
+        error = self.cli("restore", "--from", start["revision"], "--revision", start["revision"], code=2)
+        self.assertEqual(error["error"], "conflict")
+        whole = self.cli("restore", "--from", start["revision"], "--revision", changed["revision"])
+        self.assertEqual(whole["revision"], start["revision"])
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_history_keeps_a_bounded_number_of_versions(self):
+        with mock.patch.object(edits.registry, "HISTORY_LIMIT", 3):
+            for index in range(5):
+                edits.registry.keep_version(self.file, f"{index:064d}", b"<mxfile/>")
+                time.sleep(0.002)
+        kept = [revision for revision, _, _ in edits.registry.versions(self.file)]
+        self.assertEqual(kept, [f"{index:064d}" for index in (4, 3, 2)])
 
     def test_sequence_rejects_unknown_participants_without_writing(self):
         before = self.cli("inspect")
