@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shutil
+import urllib.error
 import urllib.request
 import signal
 from pathlib import Path
@@ -9,6 +10,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
@@ -63,7 +66,7 @@ class DiagramTests(unittest.TestCase):
         self.assertEqual(next(stream)[1]["version"], first["version"])
 
     def test_unchanged_file_only_sends_heartbeat(self):
-        with patch.object(relay, "HEARTBEAT_SECONDS", 0):
+        with patch.dict(os.environ, {"DIAGRAM_RELAY_HEARTBEAT": "0"}):
             stream = relay.events(self.file)
             self.assertEqual(next(stream)[0], "diagram")
             self.assertEqual(next(stream)[0], "ping")
@@ -286,7 +289,8 @@ class PluginUpdateTests(RelayProcess, unittest.TestCase):
     def test_status_reports_the_relay_process(self):
         proc, url = self.start()
         data = registry.status(int(url.rsplit(":", 1)[1].strip("/")))
-        self.assertEqual(data, {"path": str(self.file), "pid": proc.pid})
+        self.assertEqual(data, {"path": str(self.file), "pid": proc.pid, "viewers": 0,
+                                "home": str(registry.home())})
 
     def test_stop_ends_the_relay_of_this_file_only(self):
         other = self.file.with_name("other.drawio")
@@ -332,6 +336,130 @@ class PluginUpdateTests(RelayProcess, unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)["pids"], [proc.pid])
         proc.wait(10)
+
+
+
+class LifecycleTests(RelayProcess, unittest.TestCase):
+    def setUp(self):
+        isolated_home(self)
+        env = patch.dict(os.environ, {"DIAGRAM_RELAY_HEARTBEAT": "0.2"})
+        env.start()
+        self.addCleanup(env.stop)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.file = (Path(directory.name) / "design.drawio").resolve()
+        self.file.write_bytes((ROOT / "examples/service.drawio").read_bytes())
+
+    def start_idle(self, minutes):
+        proc = subprocess.Popen([sys.executable, str(ROOT / "relay.py"), str(self.file), "--idle-timeout", minutes],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.terminate)
+        url = proc.stdout.readline().strip()
+        self.assertTrue(url.startswith("http://127.0.0.1:"), proc.stderr.read() if not url else url)
+        return proc, url
+
+    def tab(self, url):
+        """An open editor tab: a live /events stream."""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        stream = opener.open(url + "events", timeout=10)
+        self.assertEqual(stream.readline(), b"retry: 1000\n")
+        return stream
+
+    def test_relay_without_a_tab_stops_after_the_idle_timeout(self):
+        proc, url = self.start_idle("0.02")  # 1.2 seconds
+        proc.wait(10)
+        self.assertIn("Stopped: no tab was open", proc.stdout.read())
+        self.assertIsNone(registry.live_url(self.file, int(url.rsplit(":", 1)[1].strip("/"))))
+        self.assertTrue(registry.entry(self.file)["closed"])
+
+    def test_an_open_tab_keeps_the_relay_until_it_closes(self):
+        proc, url = self.start_idle("0.02")
+        stream = self.tab(url)
+        number = int(url.rsplit(":", 1)[1].strip("/"))
+        time.sleep(2.5)
+        self.assertIsNone(proc.poll())
+        self.assertEqual(registry.status(number)["viewers"], 1)
+        stream.close()
+        proc.wait(15)
+        self.assertEqual(proc.returncode, 0)
+
+    def test_zero_idle_timeout_never_stops(self):
+        proc, _ = self.start_idle("0")
+        time.sleep(1.5)
+        self.assertIsNone(proc.poll())
+
+    def test_running_lists_relays_and_stop_all_ends_them(self):
+        other = self.file.with_name("other.drawio")
+        other.write_bytes(self.file.read_bytes())
+        first, url = self.start_idle("0")
+        stream = self.tab(url)
+        self.addCleanup(stream.close)
+        second = subprocess.Popen([sys.executable, str(ROOT / "relay.py"), str(other), "--idle-timeout", "0"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(second.wait, 10)
+        self.addCleanup(second.terminate)
+        second.stdout.readline()
+        listed = {item["path"]: item for item in json.loads(self.run_relay("running").stdout)["relays"]}
+        self.assertEqual(set(listed), {str(self.file), str(other)})
+        self.assertEqual((listed[str(self.file)]["url"], listed[str(self.file)]["viewers"]), (url, 1))
+        result = self.run_relay("stop", "--all")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(all(item["stopped"] for item in json.loads(result.stdout)["relays"]))
+        first.wait(10)
+        second.wait(10)
+        self.assertEqual(json.loads(self.run_relay("running").stdout), {"relays": []})
+
+
+    def test_attaching_restarts_the_idle_timer(self):
+        proc, url = self.start_idle("0.05")  # 3 seconds
+        time.sleep(2)
+        attached = self.run_relay(str(self.file))
+        self.assertIn("Attached", attached.stdout)
+        time.sleep(2)  # past the first 3 seconds, but not 3 seconds after attaching
+        self.assertIsNone(proc.poll())
+        proc.wait(10)
+        self.assertIn("Stopped: no tab was open", proc.stdout.read())
+
+    def test_listing_relays_does_not_keep_them_alive(self):
+        proc, _ = self.start_idle("0.03")  # 1.8 seconds
+        for _ in range(4):
+            self.run_relay("running")
+            time.sleep(0.3)
+        proc.wait(10)
+        self.assertEqual(proc.returncode, 0)
+
+    def test_a_tab_is_refused_once_the_relay_decided_to_stop(self):
+        server = relay.Server(("127.0.0.1", 0), relay.Handler)
+        self.addCleanup(server.server_close)
+        server.diagram = self.file
+        server.authority = f"127.0.0.1:{server.server_port}"
+        server.stopped_idle = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            opener.open(f"http://127.0.0.1:{server.server_address[1]}/events", timeout=5)
+        self.assertEqual(caught.exception.code, 503)
+        self.assertEqual(server.viewers, 0)
+
+    @unittest.skipIf(os.name == "nt" or not shutil.which("lsof"), "needs lsof")
+    def test_running_and_stop_all_find_a_relay_the_registry_forgot(self):
+        first, first_url = self.start_idle("0")
+        second = subprocess.Popen([sys.executable, str(ROOT / "relay.py"), str(self.file), "--port", "0",
+                                   "--idle-timeout", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(second.wait, 10)
+        self.addCleanup(second.terminate)
+        second_url = second.stdout.readline().strip()
+        self.assertNotEqual(first_url, second_url)
+        listed = {item["url"] for item in json.loads(self.run_relay("running").stdout)["relays"]}
+        self.assertEqual(listed, {first_url, second_url})
+        result = self.run_relay("stop", "--all")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first.wait(10)
+        second.wait(10)
+        self.assertEqual(json.loads(self.run_relay("running").stdout), {"relays": []})
 
 
 if __name__ == "__main__":

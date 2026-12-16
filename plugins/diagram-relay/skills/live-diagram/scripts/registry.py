@@ -71,22 +71,25 @@ def port(path):
     return value if isinstance(value, int) and 0 < value <= 65535 else None
 
 
-def status(number):
-    """What a relay on this port reports about itself, or None when nothing answers like a relay."""
+def status(number, touch=False):
+    """What a relay on this port reports about itself, or None when nothing answers like a relay.
+
+    touch restarts an idle relay's timer, for a caller about to share its URL."""
     if not number:
         return None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    query = "?touch=1" if touch else ""
     try:
-        with opener.open(f"http://127.0.0.1:{number}/status", timeout=STATUS_TIMEOUT) as response:
+        with opener.open(f"http://127.0.0.1:{number}/status{query}", timeout=STATUS_TIMEOUT) as response:
             data = json.loads(response.read(4096))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
 
-def live_url(path, number):
+def live_url(path, number, touch=False):
     """The viewer URL when a relay on this port serves this very file."""
-    data = status(number)
+    data = status(number, touch)
     return f"http://127.0.0.1:{number}/" if data and data.get("path") == str(path) else None
 
 
