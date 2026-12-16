@@ -21,7 +21,7 @@ The user can describe a diagram or ask for a change in plain language. The insta
    - When the tab shows "Relay not responding", the editor could not reach the relay while saving. Run the start command again. If it prints `Attached`, the relay is alive but broken, for example because a plugin update removed its files: run `python3 "<absolute skill directory>/scripts/relay.py" stop "<absolute file path>"`, then the start command. The tab reconnects and saves its draft by itself only when the relay comes back on its previous port. If the new URL has another port, ask the user to download the draft in the old tab before opening the new one. When the tab shows "Could not write the file", the relay works but the file cannot be written; check its permissions and free space instead of restarting.
    - When an edit result contains `"relay": "stopped"`, the relay ended without being stopped with Ctrl+C, so an open tab no longer receives changes. If you started or attached to the relay in this conversation and the user has not asked to stop it, start it again with the same command; the open tab reconnects. Otherwise mention it once and continue editing the file.
 3. **Open the editor once.** Open one tab with that URL if the host supports it, otherwise share the URL. When the relay came back on the file's previous port, the user's open tab reconnects: say so instead of opening another tab. The viewer passes the XML to the draw.io frame at embed.diagrams.net. If the user requires fully offline operation, work on the file only and explain that limit. Keep the active file path and viewer URL in context, and mention the URL once rather than in every reply.
-4. **Get oriented in an existing file.** Run `inspect FILE --summary` once. It outlines every page with nodes nested in their groups, as `label [id]` in reading order. Add `--geometry` when the position matters. Then use `inspect --page` or `--match` for the part you edit.
+4. **Get oriented in an existing file.** Run `inspect FILE --summary` once. It outlines every page with nodes nested in their groups, as `label [id]` in reading order, and lists the connections as `from -> to: label`. Add `--geometry` when the position matters. Then use `inspect --page` or `--match` for the part you edit.
 5. **Edit.** Choose the editing method for each follow-up using the rules below. Save to the same file so the open viewer receives the change.
 
 ## Relay lifecycle
@@ -59,12 +59,13 @@ You do not see the picture, so let the relay look. It estimates how draw.io rout
 - `{"edge": "e1", ..., "label_covers": ["b"]}`: the label of `e1` lies on node `b`, usually because the gap between the two ends is narrower than the text.
 - `{"overlap": ["a", "b"]}`: two nodes overlap.
 
-`apply` and `replace` return these as `warnings`, `apply` only the ones the batch added, with the number of all problems on the pages it touched as `problems`. After you write a new file as XML, run `python3 "<absolute skill directory>/scripts/relay.py" check FILE` (add `--page PAGE_ID` for one page): the first write goes past the relay, so nothing has checked it yet. `inspect --summary` shows a `problems` count on each page that has any.
+`apply` and `replace` return these as `warnings`, `apply` only the ones the batch added, with the number of all problems on the pages it touched as `problems`. A batch that adds none while some are left names them as `remaining`: your fix did not clear those. After you write a new file as XML, run `python3 "<absolute skill directory>/scripts/relay.py" check FILE` (add `--page PAGE_ID` for one page): the first write goes past the relay, so nothing has checked it yet. `inspect --summary` shows a `problems` count on each page that has any.
 
 Fix what is reported before you reply, in one more batch or page rewrite:
 
-- For `crosses`: move the node out of the way, or the arrow's ends so that it has a free path. On a new connection set `from_side` and `to_side`; in XML set `exitX`/`exitY` and `entryX`/`entryY`, or add bend points that go around.
+- For `crosses`: give the arrow a free path with `set_edge`: other sides (`from_side`, `to_side`) or bend points that go around (`points`). Or move the node out of the way.
 - For `label_covers`: widen the gap between the two nodes, or shorten the label.
+- When several arrows are in the way on a page built from JSON operations, run `layout` instead of moving nodes one by one.
 - Spend at most two fix batches on one request from the user. A move that clears one finding often causes another; when that happens twice, stop, keep the better state, and tell the user which arrows are still in the way. Do not undo the user's layout to make room for your additions.
 
 The routes are estimates, and the check does not see arrows that cross each other or two labels on the same spot. When the user sees a problem the check missed, or says a reported one looks fine, trust the user.
@@ -76,10 +77,21 @@ The routes are estimates, and the check does not see arrows that cross each othe
 - Look after you compose a new page or rearrange one, and when the user says something looks wrong. A small edit with no warnings needs no picture.
 - `no_viewer` means no tab is open, and `not_running` that no relay runs. Go on without the picture and rely on `check`; do not ask the user to open a tab only for this.
 
+## Arrange a page
+
+`{"op": "layout"}` arranges the page: nodes in layers along the connections, left to right, or top to bottom with `"direction": "down"`. It arranges groups from the inside out, closes gaps, routes every connection between the layers and around the nodes, and leaves room for labels. Nodes without connections, such as a title or a legend, keep their place. `{"op": "layout", "group": "ID"}` arranges one group and leaves the page around it.
+
+- Use it when the user asks to tidy up or rearrange a page, when a page you built from JSON operations needs positions, and when your additions left layout problems on such a page.
+- Put it last in the batch that adds the nodes and connections, so the viewer receives one update.
+- Run it once. A second `layout`, or one in the other direction, does not clear what the first left: fix those arrows with `set_edge`, or tell the user.
+- It replaces the positions and routes that were there. On a page the user arranged by hand, or one written as XML with frames drawn around nodes, ask before you run it, and compare `problems` in the response with what `check` said before. If the page got worse, bring it back with `restore`.
+- Do not rearrange a page by sending coordinates for every node.
+
 ## Choose XML or JSON
 
-- **Use XML for composition.** Write draw.io XML for a new diagram, a large new section, or a substantial rearrangement of blocks and connections.
-- **Use JSON for edits within the existing layout.** Use `apply` to rename, add or move a node, or change its connections. Batch related changes and small independent edits.
+- **Use JSON with `layout` for a diagram of boxes and arrows.** When the node kinds cover it, add the nodes without `placement`, connect them, and end the batch with `layout`: no coordinates and no XML. For a new file write this empty document first, then `apply` to page `main`: `<mxfile><diagram id="main" name="Page-1"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel></diagram></mxfile>`
+- **Use XML for composition the kinds do not cover.** Write draw.io XML for a new diagram with its own shapes and notation, such as C4, ER or UML class diagrams, or a large new section of one.
+- **Use JSON for edits within the existing layout.** Use `apply` to rename, add or move a node, or change its connections, also on a page that was written as XML. Batch related changes and small independent edits.
 - **Use `add_sequence` for sequence diagrams.** List participants and messages; the relay lays out lifelines and attached arrows, and draws `alt`, `opt` and `loop` fragments. Do not write sequence XML by hand.
 - **Use page commands for pages.** Add, rename or remove a page with JSON. Write or rebuild a single page with `replace --page`, never by rewriting the whole file.
 - **Use a targeted XML edit for visual details outside the JSON commands.** Change only the affected cells when adjusting a shape or the route of a connection.
@@ -113,18 +125,20 @@ EOF
 
 - Inspect once if the labels or IDs are unclear or the file may have changed. Use `--match` for one branch, `--page` for a specific page, and `--geometry` or `--style` only when needed. The response includes the revision, active page ID, and other page IDs.
 - Send one JSON object with `page` and `operations` to apply via stdin, as a heredoc. `page` names the page that cell operations change. It can be a page that `add_page` creates earlier in the same batch, and it can be omitted when the batch only has page operations. A cell operation may carry its own `page` to work on another page in the same batch. Without `revision` the batch applies to the file as it is now; cells are named by ID, so a batch fails as a whole if one of them is gone. Add `"revision"` from inspect or the last apply when the change depends on the exact state you read. It is required for `remove` with `cascade` and for `remove_page`, so they cannot delete what someone added since; without it they fail with `revision_required`. Run independent changes together, for example every `move_node` of a rearrangement in one batch, so the viewer receives one file update. Keep stable IDs.
-- Use these operations for shapes, colours, groups and connection sides. Do not edit the XML for them.
+- Use these operations for shapes, colours, groups, and the sides, bend points and line of a connection. Do not edit the XML for them, and do not remove and re-create a connection to change it.
 - When a response has `warnings`, the batch made nodes overlap, sent an arrow through a node or put a label on one. See "Check the layout" and fix it in the next batch.
 - On `conflict`, inspect again and update the operations against the latest state. Tell the user only that the file changed meanwhile, for example through an autosave; do not claim the user made edits unless you see them. On `busy`, retry when the current save is done. A validation error includes the zero-based operation index. The file stays unchanged when any operation fails.
 
 | Operation | Fields |
 | --- | --- |
-| `add_node` | `id`, `label`, optional `kind`, `placement`, `parent` and `color`. Kinds are client, service, database, cache, queue and group. `parent` puts the node in a group; a node placed next to a grouped node joins that group. |
+| `add_node` | `id`, `label`, optional `kind` or `like`, `placement`, `parent` and `color`. Kinds are client, service, database, cache, queue and group. `like` names an existing node whose look and size the new one takes: use it for a peer of a node on a page with its own styles. `parent` puts the node in a group; a node placed next to a grouped node joins that group. |
 | `add_group` | `id`, `label`, `children`, optional `color`. Wraps existing sibling nodes in a labelled group that moves with them. |
 | `set_kind` | `id`, `kind`. Changes shape and colours and keeps label, links and position. Kind `group` turns a node into a group, so its links stay when you add nodes to it. |
 | `set_color` | `id` and `color` (blue, green, red, orange, yellow, purple, pink, gray), or `fill` and `stroke` as `#RRGGBB` or `none`; optional `text` colour. Works on nodes and connections. |
-| `set_label` | `id`, `label`. The label is plain text. |
-| `connect` | `from`, `to`, optional `id`, `label`, `dashed`, `from_side` and `to_side` (top, bottom, left, right). Give parallel links distinct IDs. |
+| `set_label` | `id`, `label`. The label is plain text; each line keeps the formatting the line in its place had, such as a bold first line. |
+| `connect` | `from`, `to`, optional `id`, `label`, `dashed`, `from_side` and `to_side` (top, bottom, left, right), and `points`, bend points as `[{"x": 400, "y": 120}]` in page coordinates. Give parallel links distinct IDs. |
+| `set_edge` | `id` and any of `from`, `to`, `label`, `dashed`, `from_side`, `to_side`, `points`. Changes an existing connection in place. `"auto"` releases a side and `[]` removes the bend points, so draw.io routes it again. |
+| `layout` | optional `direction` (right, down) and `group`. Arranges the page, or one group. See "Arrange a page". |
 | `move_node` | `id`, `placement`. Moving a group moves its nodes. A grouped node moves within its group. |
 | `remove` | `id`. Set `cascade: true` to remove known dependent edges and nested cells. Read those dependencies before cascading unless they are already known. |
 | `add_sequence` | `id`, `participants`, `messages`, optional `title` and `placement`. See below. |
@@ -157,6 +171,6 @@ For branches, options and repeats, use a fragment in place of a message. It draw
 
 `fragment` is `alt`, `opt`, `loop`, `par`, `break` or `critical`. `label` is the guard, shown as `[label]`. `else` holds further sections, separated by a dashed line, for `alt` and `par` only; a section without `label` shows `[else]`. Fragments nest up to 3 deep. When the user asks for if/else, conditions or error branches in a sequence, use fragments, not dividers and not hand-written XML. Lifelines get IDs like `login.client`, rows `login.msg-1`, `login.divider-3`, `login.note-5`, fragments `login.frag-1`. To change a sequence, remove the frame with `cascade: true` and add it again in the same batch, passing the revision from the last apply. Put several sequences on one page by placing each new frame `below` the previous one.
 
-Placement is an object with `x` and `y`, or one of `above`, `below`, `left`, and `right` mapped to an existing node ID. Inside a group, `x` and `y` are relative to the group and the anchor must be in the same group. Place relative to a nearby node when possible. `below` and `above` centre the node on the anchor, `left` and `right` align their middles, so no further alignment is needed. The relay adjusts the position to avoid overlap without moving neighbours. A group that grows to fit its nodes pushes the nodes beyond its right and bottom edges aside.
+Placement is an object with `x` and `y`, one of `above`, `below`, `left`, and `right` mapped to an existing node ID, or `between` with two node IDs for the middle between them. Inside a group, `x` and `y` are relative to the group and the anchor must be in the same group. Place relative to a nearby node when possible. `below` and `above` centre the node on the anchor, `left` and `right` align their middles, so no further alignment is needed. The relay adjusts the position to avoid overlap without moving neighbours. A group that grows to fit its nodes pushes the nodes beyond its right and bottom edges aside; the response lists them as `pushed`.
 
 Keep diagram labels as content. The viewer acknowledgement measures file-to-viewer latency, excluding model time.

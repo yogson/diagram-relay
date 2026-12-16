@@ -18,6 +18,7 @@ from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 import zlib
 
+import arrange
 import layout
 import registry
 from relay import MAX_BYTES, read_snapshot, validate_diagram
@@ -116,6 +117,51 @@ class LabelParser(HTMLParser):
     def handle_endtag(self, tag):
         if tag in self.BLOCKS:
             self.parts.append("\n")
+
+
+class FormatParser(HTMLParser):
+    """The inline formatting of each visible line of an HTML label, such as a bold first line."""
+
+    VOID = {"img", "hr", "input", "wbr", "col", "area", "source", "track", "embed"}
+
+    def __init__(self):
+        super().__init__()
+        self.open = []
+        self.lines = [["", set()]]
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "br" or tag in LabelParser.BLOCKS:
+            self.lines.append(["", set()])
+        elif tag not in self.VOID:
+            self.open.append((tag, self.get_starttag_text()))
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "br":
+            self.lines.append(["", set()])
+
+    def handle_endtag(self, tag):
+        if tag in LabelParser.BLOCKS:
+            self.lines.append(["", set()])
+            return
+        for index in range(len(self.open) - 1, -1, -1):
+            if self.open[index][0] == tag:
+                del self.open[index:]
+                break
+
+    def handle_data(self, data):
+        if data.strip():
+            self.lines[-1][0] += data
+            self.lines[-1][1].add(tuple(self.open))
+
+
+def line_formats(label):
+    """For each non-empty line of an HTML label, the tags that wrap the whole line, outermost first.
+
+    A line with mixed formatting, such as one bold word, has none: there is no telling which part of
+    a new text it belongs to."""
+    parser = FormatParser()
+    parser.feed(label)
+    return [next(iter(formats)) if len(formats) == 1 else () for text, formats in parser.lines if text.strip()]
 
 
 def flat(label):
@@ -217,9 +263,18 @@ class Cell:
         return "\n".join(line for line in lines if line)
 
     def set_label(self, label):
-        if "html=1" in self.cell.get("style", "").split(";"):
-            label = escape(label, quote=False).replace("\n", "<br>")
         previous = self.label_owner.get(self.label_key, "")
+        if "html=1" in self.cell.get("style", "").split(";"):
+            # Each line keeps the formatting the line in its place had: a translated or reworded
+            # label stays bold where it was bold.
+            formats = line_formats(previous) if "<" in previous else []
+            lines = []
+            for index, line in enumerate(label.split("\n")):
+                text = escape(line, quote=False)
+                for tag, opening in reversed(formats[index] if index < len(formats) else ()):
+                    text = f"{opening}{text}</{tag}>"
+                lines.append(text)
+            label = "<br>".join(lines)
         if label == previous and (self.label_owner is self.cell or self.label_key in self.element.attrib):
             return False
         self.label_owner.set(self.label_key, label)
@@ -241,6 +296,9 @@ class Cell:
             return False
         self.cell.set("style", style)
         return True
+
+    def drop_style(self, keys):
+        return self.set_style([part for part in self.style() if part.partition("=")[0] not in keys])
 
     def update_style(self, values):
         parts = [part for part in self.style() if part.partition("=")[0] not in values]
@@ -279,6 +337,7 @@ class Page:
         if model.tag != "mxGraphModel" or self.root is None:
             raise EditError("Expected a draw.io graph with a root", "invalid_diagram")
         self.cells = {}
+        self.pushed = set()  # Nodes an operation moved aside to make room
         for element in self.root:
             cell = element if element.tag == "mxCell" else element.find("mxCell")
             if cell is not None:
@@ -296,6 +355,27 @@ class Page:
                 if reference is not None and reference not in self.cells:
                     raise EditError(f"Cell {cell.id!r} has an unknown {kind} {reference!r}",
                                     "invalid_diagram")
+
+    def origin(self, cell_id):
+        """Page coordinates of the container that a cell's geometry is relative to."""
+        x = y = 0.0
+        seen = set()
+        parent = self.cells.get(self.cells[cell_id].cell.get("parent"))
+        while parent is not None and parent.id not in seen:
+            seen.add(parent.id)
+            bounds = parent.bounds() if parent.vertex else None
+            if bounds is not None:
+                x, y = x + bounds[0], y + bounds[1]
+            parent = self.cells.get(parent.cell.get("parent"))
+        return x, y
+
+    def chain(self, cell_id):
+        """A cell and the cells it is nested in, innermost first."""
+        seen = []
+        while cell_id in self.cells and cell_id not in seen:
+            seen.append(cell_id)
+            cell_id = self.cells[cell_id].cell.get("parent")
+        return seen
 
     def get(self, cell_id):
         if cell_id not in self.cells:
@@ -317,10 +397,55 @@ class Page:
         raise EditError("The page has no drawing layer", "invalid_diagram")
 
     def append(self, element):
+        """Add a cell where draw.io keeps it: after its parent and everything already in that parent.
+
+        The editor writes cells in that order. A cell appended at the end of the file, such as a
+        node added to a group, would make the editor's next save differ from the file in order
+        alone, which reads as an edit and rewrites the file under the agent."""
         cell = Cell(element, element)
         self.index(cell)
-        self.root.append(element)
+        inside = {element.get("parent")}
+        last = None
+        for position, other in enumerate(self.root):
+            other_cell = other if other.tag == "mxCell" else other.find("mxCell")
+            other_id = other.get("id") or (other_cell.get("id") if other_cell is not None else None)
+            if other_id in inside:
+                last = position
+            elif other_cell is not None and other_cell.get("parent") in inside:
+                inside.add(other_id)
+                last = position
+        if last is None:
+            self.root.append(element)
+        else:
+            self.root.insert(last + 1, element)
         return cell
+
+    def order_cells(self):
+        """Put every cell after its parent, keeping the order among the children of each parent.
+
+        This is the order draw.io writes; see append."""
+        children = {}
+        for element in self.root:
+            cell = element if element.tag == "mxCell" else element.find("mxCell")
+            parent = cell.get("parent") if cell is not None else None
+            children.setdefault(parent if parent in self.cells else None, []).append(element)
+        ordered, seen = [], set()
+
+        def walk(element):
+            if id(element) in seen:
+                return
+            seen.add(id(element))
+            ordered.append(element)
+            cell = element if element.tag == "mxCell" else element.find("mxCell")
+            key = element.get("id") or (cell.get("id") if cell is not None else None)
+            for child in children.get(key, []) if key is not None else []:
+                walk(child)
+        for element in children.get(None, []):
+            walk(element)
+        for element in list(self.root):
+            walk(element)  # Cells in a parent cycle
+        if ordered != list(self.root):
+            self.root[:] = ordered
 
     def save_model(self):
         if self.compressed:
@@ -408,9 +533,16 @@ class Page:
         if not isinstance(placement, dict) or set(placement) == {"x", "y"} or len(placement) != 1:
             return None
         direction, anchor_id = next(iter(placement.items()))
+        if direction == "between":
+            return self.between(anchor_id)[0]
         if direction not in {"above", "below", "left", "right"}:
             return None
         return self.vertex(string(anchor_id, direction))
+
+    def between(self, value):
+        if not isinstance(value, list) or len(value) != 2 or value[0] == value[1]:
+            raise EditError("between takes two different node IDs")
+        return [self.vertex(string(item, "between")) for item in value]
 
     def children(self, container, moving=None):
         return [cell for cell in self.cells.values() if cell.vertex and cell.id != moving
@@ -436,8 +568,18 @@ class Page:
             raise EditError("placement must be an object")
         if set(placement) == {"x", "y"}:
             return number(placement["x"], "x"), number(placement["y"], "y")
+        if set(placement) == {"between"}:
+            boxes = []
+            for anchor in self.between(placement["between"]):
+                parent = anchor.cell.get("parent")
+                if (anchor.id == moving or anchor.bounds() is None
+                        or (parent != container if nested else not self.is_layer(parent))):
+                    raise EditError("between requires two other nodes in the same group or on a drawing layer")
+                boxes.append(anchor.bounds())
+            (ax, ay, aw, ah), (bx, by, bw, bh) = boxes
+            return (ax + aw / 2 + bx + bw / 2 - width) / 2, (ay + ah / 2 + by + bh / 2 - height) / 2
         if len(placement) != 1 or next(iter(placement)) not in {"above", "below", "left", "right"}:
-            raise EditError("placement requires x and y, or one of above, below, left, right")
+            raise EditError("placement requires x and y, between, or one of above, below, left, right")
         direction = next(iter(placement))
         anchor = self.anchor(placement)
         if anchor.id == moving:
@@ -478,22 +620,34 @@ class Page:
         container = cell.cell.get("parent")
         siblings = {other.id: other.bounds() for other in self.children(container, cell.id)}
 
-        def band(start, size, cross, cross_size, ahead):
-            """IDs ahead of the old edge whose span on the cross axis meets the node or a node already pushed."""
-            spans, pushed = [(cross, cross + cross_size)], set()
+        def band(main, cross, old_edge, new_edge, shift):
+            """IDs beyond the old edge that the growth, or a node it pushes, would come too close to.
+
+            `main` and `cross` are the axis indexes along and across the growth. A node with room
+            to spare stays where it is: making room must not shift a whole page."""
+            pushers = [(box[cross], box[cross] + box[cross + 2], new_edge)]
+            pushed = set()
             while True:
-                found = {key for key, box in siblings.items() if key not in pushed and ahead(box)
-                         and any(box[start] < high and low < box[start] + box[size] for low, high in spans)}
+                found = {}
+                for key, other in siblings.items():
+                    if key in pushed or other[main] < old_edge:
+                        continue
+                    if any(other[cross] < high and low < other[cross] + other[cross + 2]
+                           and other[main] < reach + CLEARANCE for low, high, reach in pushers):
+                        found[key] = (other[cross], other[cross] + other[cross + 2],
+                                      other[main] + other[main + 2] + shift)
                 if not found:
                     return pushed
-                pushed |= found
-                spans += [(siblings[key][start], siblings[key][start] + siblings[key][size]) for key in found]
+                pushed |= set(found)
+                pushers += found.values()
 
-        right = band(1, 3, y, height, lambda box: box[0] >= x + old_width) if dw else set()
-        down = band(0, 2, x, width, lambda box: box[1] >= y + old_height) if dh else set()
+        box = (x, y, width, height)
+        right = band(0, 1, x + old_width, x + width, dw) if dw else set()
+        down = band(1, 0, y + old_height, y + height, dh) if dh else set()
         for key in right | down:
             ox, oy, _, _ = siblings[key]
             position(self.cells[key].geometry(), ox + (dw if key in right else 0), oy + (dh if key in down else 0))
+        self.pushed |= right | down
         self.fit(container)
 
     def fit(self, group_id):
@@ -531,7 +685,12 @@ class Page:
         handler = OPERATIONS.get(name)
         if handler is None:
             raise EditError(f"Unsupported operation {name!r}")
-        return handler(self, operation)
+        self.pushed = set()
+        result = handler(self, operation)
+        if result is not None and self.pushed - {result.get("id")}:
+            # Making room moved these nodes; say so, since the request did not name them.
+            result["pushed"] = sorted(self.pushed - {result.get("id")})
+        return result
 
 
 def nearest_slot(direction, anchor, size, obstacles, gap=GAP):
@@ -628,10 +787,20 @@ def node_kind(value):
 
 
 def add_node(page, operation):
-    fields(operation, ("id", "label"), ("kind", "placement", "parent", "color"))
+    fields(operation, ("id", "label"), ("kind", "like", "placement", "parent", "color"))
     cell_id = new_id(page, operation["id"])
-    kind = node_kind(operation.get("kind", "service"))
-    style, width, height = STYLES[kind]
+    if "like" in operation:
+        # A peer of an existing node takes its look and size, whatever drew that node.
+        if "kind" in operation:
+            raise EditError("Give kind or like, not both")
+        model = page.vertex(string(operation["like"], "like"))
+        if model.bounds() is None or model.style_value("container") == "1":
+            raise EditError(f"{model.id!r} is not a plain node to copy", id=model.id)
+        style, (width, height) = model.cell.get("style", ""), model.bounds()[2:]
+    else:
+        kind = node_kind(operation.get("kind", "service"))
+        style, width, height = STYLES[kind]
+        style += CELL_STYLE
     anchor = page.anchor(operation.get("placement"))
     if "parent" in operation:
         container = page.vertex(string(operation["parent"], "parent"))
@@ -644,8 +813,9 @@ def add_node(page, operation):
     else:
         container = page.layer()
     x, y = page.placement(operation.get("placement"), width, height, container=container)
-    cell = ET.Element("mxCell", id=cell_id, vertex="1", parent=container, style=style + CELL_STYLE)
-    geometry = ET.SubElement(cell, "mxGeometry", width=str(width), height=str(height), attrib={"as": "geometry"})
+    cell = ET.Element("mxCell", id=cell_id, vertex="1", parent=container, style=style)
+    geometry = ET.SubElement(cell, "mxGeometry", width=f"{width:g}", height=f"{height:g}",
+                             attrib={"as": "geometry"})
     position(geometry, x, y)
     node = page.append(cell)
     node.set_label(label_value(operation["label"]))
@@ -696,6 +866,7 @@ def add_group(page, operation):
     for child, (cx, cy, _, _) in zip(children, bounds):
         child.cell.set("parent", group_id)
         position(child.geometry(), cx - x + GROUP_PAD, cy - y + GROUP_HEADER)
+    page.order_cells()  # The members now follow their group, as the editor would write them.
     width, height = inner_width + 2 * GROUP_PAD, inner_height + GROUP_HEADER + GROUP_PAD
     page.grow(group, width, height)
     return {"id": group_id, "x": x, "y": y, "width": width, "height": height}
@@ -762,29 +933,120 @@ def set_color(page, operation):
     return {"id": cell.id} if cell.update_style(color_values(cell, operation)) else None
 
 
+SIDE_KEYS = {"exit": ("exitX", "exitY", "exitDx", "exitDy", "exitPerimeter"),
+             "entry": ("entryX", "entryY", "entryDx", "entryDy", "entryPerimeter")}
+
+
+def set_side(cell, prefix, point):
+    """Fix where a connection leaves ("exit") or enters ("entry") a node, as a share of its width
+    and height, or let draw.io choose again with None."""
+    wanted = {}
+    if point is not None:
+        x, y = point
+        wanted = {f"{prefix}X": f"{x:g}", f"{prefix}Y": f"{y:g}", f"{prefix}Dx": "0", f"{prefix}Dy": "0"}
+    current = {key: cell.style_value(key) for key in SIDE_KEYS[prefix] if cell.style_value(key) is not None}
+    if current == wanted:
+        return False
+    cell.drop_style(SIDE_KEYS[prefix])
+    if wanted:
+        cell.update_style(wanted)
+    return True
+
+
+def side(operation, key, release=False):
+    """A side name as a point, or None for "auto" where a fixed side may be released."""
+    value = operation[key]
+    if release and value in (None, "auto"):
+        return None
+    if not isinstance(value, str) or value not in SIDES:
+        raise EditError(f"{key} must be one of {', '.join(SIDES)}" + (", or auto" if release else ""))
+    return SIDES[value]
+
+
+def set_points(page, cell, points):
+    """Bend points of a connection in page coordinates; an empty list lets draw.io route it."""
+    geometry = cell.cell.find("mxGeometry")
+    if geometry is None:
+        geometry = ET.SubElement(cell.cell, "mxGeometry", attrib={"as": "geometry", "relative": "1"})
+    before = [(f"{layout.number(item.get('x'), 0.0):g}", f"{layout.number(item.get('y'), 0.0):g}")
+              for item in geometry.findall("Array[@as='points']/mxPoint")]
+    ox, oy = page.origin(cell.id)
+    after = [(f"{x - ox:g}", f"{y - oy:g}") for x, y in points]
+    if before == after:
+        return False
+    for array in geometry.findall("Array[@as='points']"):
+        geometry.remove(array)
+    if after:
+        array = ET.SubElement(geometry, "Array", attrib={"as": "points"})
+        for x, y in after:
+            ET.SubElement(array, "mxPoint", x=x, y=y)
+    return True
+
+
+def bend_points(value):
+    if not isinstance(value, list) or len(value) > 50 or not all(
+            isinstance(item, dict) and set(item) == {"x", "y"} for item in value):
+        raise EditError("points must be an array of up to 50 objects with x and y")
+    return [(number(item["x"], "x"), number(item["y"], "y")) for item in value]
+
+
+def boolean(operation, key):
+    if type(operation[key]) is not bool:
+        raise EditError(f"{key} must be a boolean")
+    return operation[key]
+
+
 def connect(page, operation):
-    fields(operation, ("from", "to"), ("id", "label", "dashed", "from_side", "to_side"))
+    fields(operation, ("from", "to"), ("id", "label", "dashed", "from_side", "to_side", "points"))
     source = page.vertex(string(operation["from"], "from"))
     target = page.vertex(string(operation["to"], "to"))
     default_id = re.sub(r"[^A-Za-z0-9_.-]", "_", f"edge-{source.id}-{target.id}")
     cell_id = new_id(page, operation.get("id", default_id))
-    dashed = operation.get("dashed", False)
-    if type(dashed) is not bool:
-        raise EditError("dashed must be a boolean")
-    style = EDGE_STYLE + ("dashed=1;" if dashed else "")
+    dashed = boolean(operation, "dashed") if "dashed" in operation else False
+    sides = [(prefix, side(operation, key)) for key, prefix in (("from_side", "exit"), ("to_side", "entry"))
+             if key in operation]
+    points = bend_points(operation["points"]) if "points" in operation else []
+    label = label_value(operation.get("label", ""))
+    element = ET.Element("mxCell", id=cell_id, edge="1", parent=page.layer(),
+                         source=source.id, target=target.id, style=EDGE_STYLE + ("dashed=1;" if dashed else ""))
+    ET.SubElement(element, "mxGeometry", attrib={"as": "geometry", "relative": "1"})
+    cell = page.append(element)
+    cell.set_label(label)
+    for prefix, point in sides:
+        set_side(cell, prefix, point)
+    set_points(page, cell, points)
+    return {"id": cell_id}
+
+
+def set_edge(page, operation):
+    """Change an existing connection in place: its ends, sides, bend points, line and label."""
+    options = ("from", "to", "label", "dashed", "from_side", "to_side", "points")
+    fields(operation, ("id",), options)
+    cell = page.get(string(operation["id"], "id"))
+    if not cell.edge:
+        raise EditError(f"{cell.id!r} is not a connection")
+    if not set(operation) & set(options):
+        raise EditError("Give at least one of " + ", ".join(options))
+    changed = False
+    for key, end in (("from", "source"), ("to", "target")):
+        if key in operation:
+            node = page.vertex(string(operation[key], key))
+            if cell.cell.get(end) != node.id:
+                cell.cell.set(end, node.id)
+                changed = True
+    if "label" in operation:
+        changed = cell.set_label(label_value(operation["label"])) or changed
+    if "dashed" in operation:
+        if boolean(operation, "dashed"):
+            changed = cell.update_style({"dashed": 1}) or changed
+        else:
+            changed = cell.drop_style({"dashed"}) or changed
     for key, prefix in (("from_side", "exit"), ("to_side", "entry")):
         if key in operation:
-            side = string(operation[key], key)
-            if side not in SIDES:
-                raise EditError(f"{key} must be one of {', '.join(SIDES)}")
-            x, y = SIDES[side]
-            style += f"{prefix}X={x};{prefix}Y={y};{prefix}Dx=0;{prefix}Dy=0;"
-    cell = ET.Element("mxCell", id=cell_id, edge="1", parent=page.layer(),
-                      source=source.id, target=target.id, style=style)
-    ET.SubElement(cell, "mxGeometry", attrib={"as": "geometry", "relative": "1"})
-    label = label_value(operation.get("label", ""))
-    page.append(cell).set_label(label)
-    return {"id": cell_id}
+            changed = set_side(cell, prefix, side(operation, key, release=True)) or changed
+    if "points" in operation:
+        changed = set_points(page, cell, bend_points(operation["points"])) or changed
+    return {"id": cell.id} if changed else None
 
 
 def set_label(page, operation):
@@ -835,6 +1097,174 @@ def remove(page, operation):
     for cell_id in removing:
         page.root.remove(page.cells.pop(cell_id).element)
     return {"id": cell.id, "removed": sorted(removing)}
+
+
+def label_width(cell):
+    """Estimated width of a connection's label, so layers leave room for it."""
+    size = layout.number(cell.style_value("fontSize"), layout.EDGE_FONT)
+    return max((len(line) for line in cell.label().splitlines()), default=0) * size * layout.CHAR_WIDTH
+
+
+GROUP_COLUMN = 4  # Unconnected members of a group stack this high before a new column starts
+DETOUR = 16  # How far a connection keeps from the nodes it goes around inside a group
+
+
+def detour(unit, cell, port, front, blockers, down):
+    """Two bend points that take a connection from the edge of a group to a node inside it, past
+    the group's other nodes that lie in between. Empty when the way is free.
+
+    Boxes are in page coordinates; `port` is where the connection meets the node, as a share of
+    the node's extent across the reading direction; `front` tells which side of the group it is.
+    The points run from the node outwards."""
+    def turn(box):
+        return (box[1], box[0], box[3], box[2]) if down else box
+    (ux, _, uw, _), (cx, cy, cw, ch) = turn(unit), turn(cell)
+    level = cy + ch * port
+    near, far = (cx + cw, ux + uw) if front else (ux, cx)
+    between = [box for box in map(turn, blockers)
+               if box[0] < far and near < box[0] + box[2] and box[1] - 2 < level < box[1] + box[3] + 2]
+    if not between:
+        return []
+    above = min(box[1] for box in between) - DETOUR
+    below = max(box[1] + box[3] for box in between) + DETOUR
+    lane = above if level - above <= below - level else below
+    points = [(cx + cw + DETOUR, lane), (ux + uw + DETOUR, lane)] if front else [(cx - DETOUR, lane), (ux - DETOUR, lane)]
+    return [(y, x) for x, y in points] if down else points
+
+
+def arrange_scope(page, direction, group):
+    """Arrange the nodes on the drawing layers, or the members of one group. Returns how many
+    nodes moved and how many connections were routed again."""
+    inside = (lambda parent: parent == group.id) if group else page.is_layer
+    boxes = {cell.id: cell.bounds() for cell in page.cells.values()
+             if cell.vertex and cell.bounds() is not None and inside(cell.cell.get("parent"))}
+    if not boxes:
+        return 0, 0
+    # A box drawn around other nodes, such as a hand-made boundary, moves with them as one unit.
+    # A real group holds its members by nesting; a node that merely lies under it is not one.
+    outer = {}
+    for key, box in boxes.items():
+        holders = [other for other, around in boxes.items() if other != key and not page.cells[other].group
+                   and layout.contains(around, box)]
+        outer[key] = max(holders, key=lambda other: boxes[other][2] * boxes[other][3]) if holders else key
+
+    def unit(cell_id):
+        seen = set()
+        while cell_id in page.cells and cell_id not in seen:
+            if cell_id in outer:
+                return outer[cell_id]
+            seen.add(cell_id)
+            cell_id = page.cells[cell_id].cell.get("parent")
+        return None
+
+    links = []
+    for cell in page.cells.values():
+        if cell.edge:
+            source, target = unit(cell.cell.get("source")), unit(cell.cell.get("target"))
+            if source is not None and target is not None and source != target:
+                links.append((cell.id, source, target, label_width(cell),
+                              cell.cell.get("source"), cell.cell.get("target")))
+    tops = {key: box for key, box in boxes.items() if outer[key] == key}
+    positions, routes = arrange.arrange(tops, links, direction)
+    if not positions and group is None:
+        return 0, 0
+    if not positions:
+        # Unconnected members of a group are peers: one layer in the order they have now, in
+        # columns (or rows) of a few so that a large group does not become one long strip.
+        vertical = direction == "right"
+        members = sorted(tops, key=lambda key: (tops[key][1], tops[key][0]) if vertical
+                         else (tops[key][0], tops[key][1]))
+        across = max(tops[key][2 if vertical else 3] for key in members) + arrange.NODE_GAP
+        for index, key in enumerate(members):
+            _, _, width, height = tops[key]
+            line, place = divmod(index, GROUP_COLUMN)
+            before = members[line * GROUP_COLUMN:index]
+            along = sum(tops[other][3 if vertical else 2] + arrange.NODE_GAP for other in before)
+            positions[key] = (line * across, along) if vertical else (along, line * across)
+    else:
+        # Nodes without connections keep their place, moving only as far as the arranged part grew
+        # or shrank past them: a legend below stays below.
+        old = [tops[key] for key in positions]
+        new = [(x, y, tops[key][2], tops[key][3]) for key, (x, y) in positions.items()]
+        (old_right, old_bottom), (new_right, new_bottom) = [
+            (max(box[0] + box[2] for box in found), max(box[1] + box[3] for box in found)) for found in (old, new)]
+        for key, (x, y, width, height) in tops.items():
+            if key not in positions:
+                positions[key] = (x + (new_right - old_right if x >= old_right else 0),
+                                  y + (new_bottom - old_bottom if y >= old_bottom else 0))
+    shift_x = shift_y = 0.0
+    if group is not None:
+        shift_x = GROUP_PAD - min(x for x, y in positions.values())
+        shift_y = GROUP_HEADER - min(y for x, y in positions.values())
+    moved = 0
+    for key, box in boxes.items():
+        top = outer[key]
+        x = box[0] + positions[top][0] - tops[top][0] + shift_x
+        y = box[1] + positions[top][1] - tops[top][1] + shift_y
+        if (x, y) != box[:2]:
+            position(page.cells[key].geometry(), x, y)
+            moved += 1
+    base_x, base_y = (0.0, 0.0) if group is None else page.origin(next(iter(boxes)))
+    placed = layout.Layout(page)
+    down = direction == "down"
+    routed = 0
+    for key, route in routes.items():
+        cell = page.cells[key]
+        changed = set_side(cell, "exit", route.get("exit"))
+        changed = set_side(cell, "entry", route.get("entry")) or changed
+        points = [(x + shift_x + base_x, y + shift_y + base_y) for x, y in route["points"]]
+        for end, name in (("exit", "source"), ("entry", "target")):
+            node = cell.cell.get(name)
+            holder = unit(node)
+            if node == holder or end not in route or node not in placed.boxes or holder not in placed.boxes:
+                continue
+            # The node sits inside a unit: go around the unit's other nodes on the way to its edge.
+            own = set(page.chain(node))
+            blockers = [box for other, box in placed.obstacles.items()
+                        if other not in own and holder in page.chain(other) and node not in page.chain(other)]
+            along, across = route[end][::-1] if down else route[end]
+            bends = detour(placed.boxes[holder], placed.boxes[node], across, along == 1.0, blockers, down)
+            points = bends + points if end == "exit" else points + bends[::-1]
+        routed += bool(set_points(page, cell, points) or changed)
+    if group is not None:
+        placed = [page.cells[key].bounds() for key in boxes]
+        size = (max(x + width for x, _, width, _ in placed) + GROUP_PAD,
+                max(y + height for _, y, _, height in placed) + GROUP_PAD)
+        if size != group.bounds()[2:]:
+            page.grow(group, *size)
+            page.fit(group.cell.get("parent"))
+            moved += 1
+    return moved, routed
+
+
+def arrange_nodes(page, operation):
+    """Lay the nodes of a page, or of one group, out in layers along the connections."""
+    fields(operation, (), ("direction", "group"))
+    direction = operation.get("direction", "right")
+    if direction not in ("right", "down"):
+        raise EditError("direction must be right or down")
+    group = None
+    if "group" in operation:
+        group = page.vertex(string(operation["group"], "group"))
+        if not group.group:
+            raise EditError(f"{group.id!r} is not a group", id=group.id)
+
+    # Inner groups first: a group has its final size before the nodes around it are placed.
+    scopes = sorted((cell for cell in page.cells.values() if cell.group
+                     and (group is None or group.id in page.chain(cell.id))),
+                    key=lambda cell: len(page.chain(cell.id)), reverse=True)
+    moved = routed = 0
+    for scope in scopes + ([None] if group is None else []):
+        nodes, edges = arrange_scope(page, direction, scope)
+        moved, routed = moved + nodes, routed + edges
+    if group is None and not any(cell.edge for cell in page.cells.values()):
+        raise EditError("Nothing to arrange: this page has no connections")
+    if not moved and not routed:
+        return None
+    result = {"direction": direction, "nodes": moved, "edges": routed}
+    if group is not None:
+        result["id"] = group.id
+    return result
 
 
 def style_colors(kind):
@@ -1042,6 +1472,7 @@ OPERATIONS = {
     "add_node": add_node, "connect": connect, "set_label": set_label,
     "move_node": move_node, "remove": remove, "add_sequence": add_sequence,
     "add_group": add_group, "set_kind": set_kind, "set_color": set_color,
+    "set_edge": set_edge, "layout": arrange_nodes,
 }
 
 
@@ -1205,11 +1636,23 @@ def summary(path, limit=60, geometry=False, page_id=None):
         if page_id is not None and key != page_id:
             continue
         page = document.model(key)
+        edges = [cell for cell in page.cells.values() if cell.edge]
         entry = {
             "id": key, "name": item.get("name", key),
-            "edges": sum(1 for cell in page.cells.values() if cell.edge),
+            "edges": len(edges),
             "nodes": page.outline(limit, geometry),
         }
+        # What connects to what, by ID, so one read is enough to pick a diagram up.
+        links = [f"{cell.cell.get('source')} -> {cell.cell.get('target')}"
+                 + (": " + " ".join(cell.label().split()) if cell.label() else "")
+                 for cell in edges if cell.cell.get("source") and cell.cell.get("target")
+                 and cell.cell.get("source") in page.cells
+                 and not any(shape in page.cells[cell.cell.get("source")].cell.get("style", "")
+                             for shape in layout.SEQUENCE_SHAPES)]
+        if links:
+            entry["links"] = links if limit is None else links[:limit]
+            if limit is not None and len(links) > limit:
+                entry["links"].append(f"... {len(links) - limit} more")
         found = len(page_problems(page))
         if found:
             entry["problems"] = found  # `check` lists them.
@@ -1221,7 +1664,7 @@ def page_problems(page):
     """What a reader would trip over on a page: overlapping nodes, arrows through nodes, labels on nodes."""
     # A box drawn around other nodes, such as a panel behind them, is a backdrop, not an overlap.
     pairs = [pair for pair in sorted(page.overlaps())
-             if not any(layout.contains(page.cells[a].bounds(), page.cells[b].bounds())
+             if not any(not page.cells[a].group and layout.contains(page.cells[a].bounds(), page.cells[b].bounds())
                         for a, b in (pair, pair[::-1]))]
     return [{"overlap": list(pair)} for pair in pairs] + layout.report(page, layout.problems(page))
 
@@ -1309,6 +1752,7 @@ def apply(path, request):
             result["page"] = page_id
         warnings = [{"overlap": list(pair), "page": key} for key, page in edited.items()
                     for pair in sorted(page.overlaps() - overlapping[key])]
+        remaining = [{**problem, "page": key} for key, page in edited.items() for problem in page_problems(page)]
         for key, page in edited.items():
             added = [item for item in layout.problems(page) if item not in routed[key]]
             warnings += [{**entry, "page": key} for entry in layout.report(page, added)]
@@ -1316,9 +1760,12 @@ def apply(path, request):
             result["warnings"] = warnings[:PROBLEM_LIMIT]
         # Warnings name what this batch added. Say how much is wrong in all, so a quiet batch on a
         # page with old problems does not read as a clean page.
-        total = sum(len(page_problems(page)) for page in edited.values())
-        if total:
-            result["problems"] = total
+        if remaining:
+            result["problems"] = len(remaining)
+            if not warnings:
+                # Nothing new, but not clean either: name what is still there, so a fix that did
+                # not work is not mistaken for one that did.
+                result["remaining"] = remaining[:5]
         return result
 
 

@@ -143,6 +143,29 @@
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
       [...element.children].map(node)
     ]
+    // draw.io writes each cell after its parent, so a group is followed by its nodes. A file may
+    // list them elsewhere, for example a node added to a group later. Only the order among the
+    // children of one parent means something (what is drawn on top), so compare in draw.io's order.
+    const cells = root => {
+      const inner = element => element.tagName === "mxCell" ? element : element.querySelector(":scope > mxCell")
+      const key = element => element.getAttribute("id") ?? inner(element)?.getAttribute("id")
+      const children = new Map()
+      const ordered = []
+      const seen = new Set()
+      const walk = element => {
+        if (seen.has(element)) return
+        seen.add(element)
+        ordered.push(element)
+        for (const child of children.get(key(element)) || []) walk(child)
+      }
+      for (const element of root.children) {
+        const parent = inner(element)?.getAttribute("parent")
+        if (parent != null) children.set(parent, [...(children.get(parent) || []), element])
+      }
+      for (const element of root.children) if (inner(element)?.getAttribute("parent") == null) walk(element)
+      for (const element of root.children) walk(element)  // Cells whose parent is missing
+      return ordered.map(node)
+    }
     return elements.map((page, index) => {
       const model = page.tagName === "mxGraphModel" ? page : page.querySelector(":scope > mxGraphModel")
       const root = model?.querySelector(":scope > root")
@@ -152,7 +175,7 @@
         name: page.getAttribute("name"),
         key: page.getAttribute("id") || "page-" + (index + 1),
         label: page.getAttribute("name") || local("Page ", "Страница ") + (index + 1),
-        content: JSON.stringify(root ? node(root) : page.textContent.trim())
+        content: JSON.stringify(root ? cells(root) : page.textContent.trim())
       }
     })
   }
@@ -227,8 +250,11 @@
 
   function stepShot() {
     // Take the picture once the editor shows the file as it is now.
-    if (!shot || shot.sent || !ready || !shown || pending || probe || verify || failed) return
-    if (latest && latest.version !== shown && !draft) return
+    if (!shot || shot.sent) return
+    // A tab that cannot bring itself up to date would hand in an old picture as if it were new.
+    if (saveError || failed || moved) return answerShot(JSON.stringify({error: "stale"}), "application/json")
+    if (!ready || !shown || pending || probe || verify) return
+    if (latest && latest.version !== shown) return
     // draw.io draws the first page unless told otherwise; it finds another page by the ID in the file.
     const request = {action: "export", format: "png", scale: 1, border: 16, background: "#ffffff"}
     if (shot.page === null) request.currentPage = true
