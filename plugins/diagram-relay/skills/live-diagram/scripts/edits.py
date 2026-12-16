@@ -1127,7 +1127,7 @@ def require_revision(snapshot, revision):
         raise EditError("File changed since the edit began", "conflict", revision=snapshot["version"])
 
 
-def atomic_save(path, data, revision):
+def atomic_save(path, data, revision, autosave=False):
     if len(data) > MAX_BYTES:
         raise EditError("Result exceeds the viewer's 16 MiB limit")
     name = None
@@ -1141,7 +1141,7 @@ def atomic_save(path, data, revision):
         snapshot = current_snapshot(path)
         require_revision(snapshot, revision)
         # Keep what this write replaces: a page deleted by accident can then be restored.
-        registry.keep_version(path, snapshot["version"], snapshot["xml"].encode("utf-8"))
+        registry.keep_version(path, snapshot["version"], snapshot["xml"].encode("utf-8"), autosave)
         name.replace(path)
         return hashlib.sha256(data).hexdigest()
     finally:
@@ -1149,7 +1149,7 @@ def atomic_save(path, data, revision):
             name.unlink(missing_ok=True)
 
 
-def replace_diagram(path, data, revision):
+def replace_diagram(path, data, revision, autosave=False):
     """Commit a complete diagram from the editor or CLI against its original revision."""
     if len(data) > MAX_BYTES:
         raise EditError("Result exceeds the viewer's 16 MiB limit")
@@ -1160,7 +1160,7 @@ def replace_diagram(path, data, revision):
         if snapshot["version"] == proposed:
             return {"revision": proposed}
         require_revision(snapshot, revision)
-        return {"revision": atomic_save(path, data, revision)}
+        return {"revision": atomic_save(path, data, revision, autosave)}
 
 
 def inspect(path, page_id=None, match=None, geometry=False, style=False):
@@ -1342,13 +1342,15 @@ def history(path, limit=20):
 def restore(path, source, revision, page_id=None):
     """Bring back an earlier version, or one page of it, as a new write against the current revision."""
     source = string(source, "from").lower()
-    matches = [item for key, _, item in registry.versions(path) if key.startswith(source)]
-    if len(source) < 8 or len({item.stem for item in matches}) != 1:
+    # versions() is newest first; the same revision may be kept more than once.
+    matches = [(key, item) for key, _, item in registry.versions(path) if key.startswith(source)]
+    if len(source) < 8 or len({key for key, _ in matches}) != 1:
         raise EditError("Name one kept version: --from takes a revision, or at least 8 of its first characters, "
                         "from history", "unknown_version")
-    data = matches[0].read_bytes()
+    restored, item = matches[0]
+    data = item.read_bytes()
     if page_id is None:
-        return {**replace_diagram(path, data, revision), "restored": matches[0].stem.partition("-")[2]}
+        return {**replace_diagram(path, data, revision), "restored": restored}
     document = Document(data.decode("utf-8-sig"))
     if page_id not in document.pages:
         raise EditError(f"That version has no page {page_id!r}", "unknown_page",
@@ -1356,7 +1358,7 @@ def restore(path, source, revision, page_id=None):
     model = document.model(page_id).model
     output = replace_page(path, ET.tostring(model, encoding="utf-8"), revision, page_id,
                           document.pages[page_id].get("name"))
-    return {**output, "restored": matches[0].stem.partition("-")[2]}
+    return {**output, "restored": restored}
 
 
 def main(argv=None):

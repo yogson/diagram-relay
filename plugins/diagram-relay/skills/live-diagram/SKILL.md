@@ -35,7 +35,7 @@ The relay stops by itself 30 minutes after the last editor tab closes, or 30 min
 
 ## Restore lost work
 
-Every write keeps the version it replaces: agent edits, `replace` and the editor's autosaves alike, the last 50 per file. When the user says something disappeared, for example a page emptied by a stray key in the editor:
+Every write keeps the version it replaces, the last 50 per file: every agent edit and `replace`, and from the editor's autosaves one version per 30 seconds, the state before each burst of drawing. When the user says something disappeared, for example a page emptied by a stray key in the editor:
 
 1. Run `python3 "<absolute skill directory>/scripts/relay.py" history "<absolute file path>"`. It lists kept versions, newest first, with each page's node count, and the `current` revision.
 2. Pick the newest version where the page still had its content. Tell the user which version, from when, and what it holds.

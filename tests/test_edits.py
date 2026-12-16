@@ -441,6 +441,31 @@ class EditTests(unittest.TestCase):
         kept = [revision for revision, _, _ in edits.registry.versions(self.file)]
         self.assertEqual(kept, [f"{index:064d}" for index in (4, 3, 2)])
 
+    def test_restore_takes_a_revision_kept_more_than_once(self):
+        start = self.cli("inspect")
+        first = self.batch(start, {"op": "set_label", "id": "w2", "label": "Orders"})
+        back = self.cli("restore", "--from", start["revision"], "--revision", first["revision"])
+        self.assertEqual(back["revision"], start["revision"])
+        again = self.batch(self.cli("inspect"), {"op": "set_label", "id": "w2", "label": "Billing"})
+        kept = [revision for revision, _, _ in edits.registry.versions(self.file.resolve())]
+        self.assertEqual(kept.count(start["revision"]), 2)
+        restored = self.cli("restore", "--from", start["revision"], "--revision", again["revision"])
+        self.assertEqual(restored["restored"], start["revision"])
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_editor_autosaves_keep_one_version_per_burst(self):
+        path = self.file.resolve()
+        for index in range(4):
+            edits.registry.keep_version(path, f"{index:064d}", b"<mxfile/>", autosave=True)
+            time.sleep(0.002)
+        self.assertEqual([revision for revision, _, _ in edits.registry.versions(path)], [f"{0:064d}"])
+        # Agent writes are always kept.
+        edits.registry.keep_version(path, f"{9:064d}", b"<mxfile/>")
+        self.assertEqual(len(edits.registry.versions(path)), 2)
+        with mock.patch.object(edits.registry, "AUTOSAVE_SPACING", 0):
+            edits.registry.keep_version(path, f"{5:064d}", b"<mxfile/>", autosave=True)
+        self.assertEqual(len(edits.registry.versions(path)), 3)
+
     def test_sequence_rejects_unknown_participants_without_writing(self):
         before = self.cli("inspect")
         error = self.batch(before, {

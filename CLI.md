@@ -92,7 +92,7 @@ Compressed pages are supported. Editing one writes that page as XML and preserve
 
 ## Restore an earlier version
 
-Every write keeps the version it replaces, the last 50 per file, in `~/.diagram-relay/history/`. That covers `apply`, `replace`, `restore` and the editor's autosaves.
+Every write keeps the version it replaces, the last 50 per file, in `~/.diagram-relay/history/`. That covers `apply`, `replace` and `restore`; editor autosaves keep at most one version per 30 seconds, the state before each burst of drawing, so editing does not push out the version before an accident.
 
 ```sh
 python3 relay.py history examples/service.drawio
