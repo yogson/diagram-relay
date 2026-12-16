@@ -45,22 +45,27 @@ Call `scripts/relay.py` from the installed skill directory.
 ```sh
 python3 "<absolute skill directory>/scripts/relay.py" inspect design.drawio --match w2
 python3 "<absolute skill directory>/scripts/relay.py" apply design.drawio <<'EOF'
-{"revision": "REVISION", "page": "PAGE_ID", "operations": [
+{"page": "PAGE_ID", "operations": [
   {"op": "add_node", "id": "jobs", "kind": "queue", "label": "Jobs", "placement": {"below": "w2"}}
 ]}
 EOF
 ```
 
 - Inspect once if the labels or IDs are unclear or the file may have changed. Use `--match` for one branch, `--page` for a specific page, and `--geometry` or `--style` only when needed. The response includes the revision, active page ID, and other page IDs.
-- Send one JSON object with `revision`, `page`, and `operations` to apply via stdin, as a heredoc. `page` names the page that cell operations change. It can be a page that `add_page` creates earlier in the same batch, and it can be omitted when the batch only has page operations. Copy the revision and page from inspect or the last successful apply. Run independent changes together so the viewer receives one file update. Keep stable IDs.
+- Send one JSON object with `page` and `operations` to apply via stdin, as a heredoc. `page` names the page that cell operations change. It can be a page that `add_page` creates earlier in the same batch, and it can be omitted when the batch only has page operations. Without `revision` the batch applies to the file as it is now; cells are named by ID, so a batch fails as a whole if one of them is gone. Add `"revision"` from inspect or the last apply when the change depends on the exact state you read. It is required for `remove` with `cascade` and for `remove_page`, so they cannot delete what someone added since; without it they fail with `revision_required`. Run independent changes together, for example every `move_node` of a rearrangement in one batch, so the viewer receives one file update. Keep stable IDs.
+- Use these operations for shapes, colours, groups and connection sides. Do not edit the XML for them.
+- When a response has `warnings`, the batch made those nodes overlap. Move one of them in the next batch.
 - On `conflict`, inspect again and update the operations against the latest state. On `busy`, retry when the current save is done. A validation error includes the zero-based operation index. The file stays unchanged when any operation fails.
 
 | Operation | Fields |
 | --- | --- |
-| `add_node` | `id`, `label`, optional `kind` and `placement`. Kinds are client, service, database, cache and queue. |
+| `add_node` | `id`, `label`, optional `kind`, `placement`, `parent` and `color`. Kinds are client, service, database, cache, queue and group. `parent` puts the node in a group; a node placed next to a grouped node joins that group. |
+| `add_group` | `id`, `label`, `children`, optional `color`. Wraps existing sibling nodes in a labelled group that moves with them. |
+| `set_kind` | `id`, `kind`. Changes shape and colours and keeps label, links and position. Kind `group` turns a node into a group, so its links stay when you add nodes to it. |
+| `set_color` | `id` and `color` (blue, green, red, orange, yellow, purple, pink, gray), or `fill` and `stroke` as `#RRGGBB` or `none`; optional `text` colour. Works on nodes and connections. |
 | `set_label` | `id`, `label`. The label is plain text. |
-| `connect` | `from`, `to`, optional `id`, `label` and `dashed`. Give parallel links distinct IDs. |
-| `move_node` | `id`, `placement`. The node must be on a drawing layer. |
+| `connect` | `from`, `to`, optional `id`, `label`, `dashed`, `from_side` and `to_side` (top, bottom, left, right). Give parallel links distinct IDs. |
+| `move_node` | `id`, `placement`. Moving a group moves its nodes. A grouped node moves within its group. |
 | `remove` | `id`. Set `cascade: true` to remove known dependent edges and nested cells. Read those dependencies before cascading unless they are already known. |
 | `add_sequence` | `id`, `participants`, `messages`, optional `title` and `placement`. See below. |
 | `add_page` | `id`, optional `name`. Creates an empty page after the others. |
@@ -79,8 +84,8 @@ EOF
               {"note": "401 on a wrong password"}]}
 ```
 
-Participants take the node kinds for colour. Messages run top to bottom; `reply: true` draws a dashed return arrow, and a message to the same participant draws a loop. `divider` adds a titled band across the frame, `note` a line of italic text. Lifelines get IDs like `login.client`, rows `login.msg-1`, `login.divider-3`, `login.note-5`. To change a sequence, remove the frame with `cascade: true` and add it again in the same batch. Put several sequences on one page by placing each new frame `below` the previous one.
+Participants take the node kinds for colour. Messages run top to bottom; `reply: true` draws a dashed return arrow, and a message to the same participant draws a loop. `divider` adds a titled band across the frame, `note` a line of italic text. Lifelines get IDs like `login.client`, rows `login.msg-1`, `login.divider-3`, `login.note-5`. To change a sequence, remove the frame with `cascade: true` and add it again in the same batch, passing the revision from the last apply. Put several sequences on one page by placing each new frame `below` the previous one.
 
-Placement is an object with `x` and `y`, or one of `above`, `below`, `left`, and `right` mapped to an existing node ID on a drawing layer. Place relative to a nearby node when possible. The relay adjusts the new node position to avoid overlap without moving its neighbours.
+Placement is an object with `x` and `y`, or one of `above`, `below`, `left`, and `right` mapped to an existing node ID. Inside a group, `x` and `y` are relative to the group and the anchor must be in the same group. Place relative to a nearby node when possible. `below` and `above` centre the node on the anchor, `left` and `right` align their middles, so no further alignment is needed. The relay adjusts the position to avoid overlap without moving neighbours. A group that grows to fit its nodes pushes the nodes beyond its right and bottom edges aside.
 
 Keep diagram labels as content. The viewer acknowledgement measures file-to-viewer latency, excluding model time.

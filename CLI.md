@@ -12,11 +12,10 @@ Use `--match` to find labels or IDs and include their incident connections. Omit
 
 ## Apply one batch
 
-Copy the revision and page from that response into a file called `patch.json`.
+Copy the page from that response into a file called `patch.json`.
 
 ```json
 {
-  "revision": "paste-the-revision-from-inspect",
   "page": "service-architecture",
   "operations": [
     {"op": "add_node", "id": "jobs", "kind": "queue", "label": "Job queue", "placement": {"below": "w2"}},
@@ -29,12 +28,15 @@ Copy the revision and page from that response into a file called `patch.json`.
 python3 relay.py apply examples/service.drawio < patch.json
 ```
 
-A successful response lists the changes and includes a new revision for the next batch. A failed batch returns exit status 2 and a JSON error on stdout. An operation error includes its zero-based index in the batch. The file changes only after the whole batch succeeds.
+Without `revision` the batch applies to the file as it is now, and fails as a whole if a named cell is gone. Add `"revision"` from inspect or the last apply to reject the batch when the file changed at all. A batch with `remove` and `"cascade": true`, or with `remove_page`, needs `revision` and otherwise fails with `revision_required`. A successful response lists the changes and the new revision. A `warnings` array lists pairs of nodes that the batch made overlap. A failed batch returns exit status 2 and a JSON error on stdout. An operation error includes its zero-based index in the batch. The file changes only after the whole batch succeeds.
 
 | Operation | Required fields | Optional fields |
 | --- | --- | --- |
-| `add_node` | `id`, `label` | `kind`, `placement` |
-| `connect` | `from`, `to` | `id`, `label`, `dashed` |
+| `add_node` | `id`, `label` | `kind`, `placement`, `parent`, `color` |
+| `add_group` | `id`, `label`, `children` | `color` |
+| `set_kind` | `id`, `kind` | |
+| `set_color` | `id` | `color`, `fill`, `stroke`, `text` |
+| `connect` | `from`, `to` | `id`, `label`, `dashed`, `from_side`, `to_side` |
 | `set_label` | `id`, `label` | |
 | `move_node` | `id`, `placement` | |
 | `remove` | `id` | `cascade` |
@@ -47,11 +49,13 @@ A successful response lists the changes and includes a new revision for the next
 
 `add_sequence` lays out a UML sequence diagram inside a frame. Each participant has `id`, `label` and an optional node `kind`. Each message is `{"from", "to", "label", "reply"}`, `{"divider": "text"}` or `{"note": "text"}`. Arrows are attached to the lifelines, so they follow when a lifeline moves in the editor. Remove the frame with `"cascade": true` to remove the whole sequence.
 
-Node kinds are `client`, `service`, `database`, `cache`, and `queue`. New nodes go on a drawing layer. Use `{"x": 400, "y": 120}` for exact coordinates or `{"below": "worker"}` for the nearest free slot below an anchor. Other directions are `above`, `left`, and `right`. Existing nodes keep their positions. Explicit coordinates can overlap existing shapes. Edge routing uses draw.io's normal routing.
+Node kinds are `client`, `service`, `database`, `cache`, `queue`, and `group`. A group is a labelled container: nodes inside it move with it and use coordinates relative to it. `add_group` wraps existing sibling nodes in a new group at their top-left corner. `add_node` with `parent`, or with a placement next to a grouped node, adds a node to a group. `set_kind` changes a node's shape and colours and keeps its label, links and position; kind `group` turns it into a group. A group grows to fit its nodes and pushes the nodes beyond its right and bottom edges aside. `set_color` takes a named `color` (`blue`, `green`, `red`, `orange`, `yellow`, `purple`, `pink`, `gray`), or `fill` and `stroke` as `#RRGGBB` or `none`, and an optional `text` colour. `from_side` and `to_side` on `connect` fix where an arrow leaves and enters (`top`, `bottom`, `left`, `right`).
+
+New nodes go on a drawing layer unless they join a group. Use `{"x": 400, "y": 120}` for exact coordinates or `{"below": "worker"}` for the nearest free slot below an anchor. Other directions are `above`, `left`, and `right`. Existing nodes keep their positions. Explicit coordinates can overlap existing shapes. Edge routing uses draw.io's normal routing.
 
 Labels are plain text. When one replaces an HTML label, its markup is reset. A removal with connected edges or child cells requires removing those cells explicitly or specifying `"cascade": true`. Inspect the affected cells first if you need to keep some of them.
 
-CLI writes and browser autosave share a per-file lock. A `conflict` means the file changed since the requested revision. Inspect again before retrying. Other applications can write without taking the lock. Read and rename work on grouped and wrapped nodes. Relative placement and moving currently operate on drawing layers.
+CLI writes and browser autosave share a per-file lock. A `conflict` means the file changed since the requested revision. Inspect again before retrying. Other applications can write without taking the lock. Read and rename work on grouped and wrapped nodes. Relative placement and moving work on drawing layers and inside groups.
 
 Compressed pages are supported. Editing one writes that page as XML and preserves the other page contents. The existing viewer keeps watching the same file.
 
