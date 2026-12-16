@@ -64,7 +64,7 @@ SEQ_ROW = 44
 SEQ_LIFELINE_WIDTH = 140
 SEQ_MAX_ITEMS = 200
 SEQ_MAX_PARTICIPANTS = 12
-SEQ_RESERVED = re.compile(r"(msg|divider|note|frag)-[0-9]+(-.*)?")  # IDs of generated rows
+SEQ_RESERVED = re.compile(r"(msg|divider|note)-[0-9]+|frag-[0-9]+(-.*)?")  # IDs of generated rows
 SEQ_FRAGMENTS = {"alt", "opt", "loop", "par", "break", "critical"}
 SEQ_ELSE_FRAGMENTS = {"alt", "par"}  # Fragments with more than one section
 SEQ_MAX_DEPTH = 3
@@ -81,10 +81,10 @@ DIVIDER_STYLE = ("text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;sp
 NOTE_STYLE = ("text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacingLeft=10;"
               "fontStyle=2;fontSize=12;fontColor=#475569;strokeColor=none;fillColor=none;")
 FRAGMENT_STYLE = ("shape=umlFrame;whiteSpace=wrap;html=1;fillColor=none;strokeColor=#64748B;fontColor=#172033;"
-                  "fontSize=12;fontStyle=1;width=60;height=20;")
+                  "fontSize=12;fontStyle=1;width=60;height=20;pointerEvents=0;")
 CONDITION_STYLE = ("text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacingLeft=4;"
-                   "fontSize=12;fontColor=#334155;strokeColor=none;fillColor=none;")
-SECTION_STYLE = "line;html=1;dashed=1;strokeWidth=1;strokeColor=#64748B;fillColor=none;"
+                   "fontSize=12;fontColor=#334155;strokeColor=none;fillColor=none;pointerEvents=0;")
+SECTION_STYLE = "line;html=1;dashed=1;strokeWidth=1;strokeColor=#64748B;fillColor=none;pointerEvents=0;"
 
 
 class EditError(ValueError):
@@ -453,7 +453,8 @@ class Page:
         for cell in self.cells.values():
             style = cell.cell.get("style", "")
             parent = self.cells.get(cell.cell.get("parent"))
-            in_sequence = parent is not None and "shape=umlFrame" in parent.cell.get("style", "")
+            in_sequence = (parent is not None and "shape=umlFrame" in parent.cell.get("style", "")
+                           and cell.id.startswith(parent.id + "."))  # Laid out by add_sequence
             if (cell.vertex and cell.bounds() is not None and not style.startswith("text")
                     and "shape=umlLifeline" not in style and not in_sequence):
                 boxes.setdefault(cell.cell.get("parent"), []).append((cell.id, cell.bounds()))
@@ -931,7 +932,7 @@ def add_sequence(page, operation):
             elif "divider" in item or "note" in item:
                 kind = "divider" if "divider" in item else "note"
                 fields(item, (kind,))
-                rows.append((kind, label_value(item[kind])))
+                rows.append((kind, (label_value(item[kind]), depth)))
             else:
                 message(item, index)
             if len(rows) > SEQ_MAX_ITEMS * 2:
@@ -969,7 +970,7 @@ def add_sequence(page, operation):
         else:
             layout.append((kind, value, row_y, row_y))
             row_y += SEQ_ROW
-    lifeline_height = row_y - SEQ_TOP
+    lifeline_height = row_y - SEQ_TOP + SEQ_ROW // 2
     height = SEQ_TOP + lifeline_height + SEQ_PAD
     x, y = page.placement(operation.get("placement"), width, height)
 
@@ -1014,7 +1015,10 @@ def add_sequence(page, operation):
     for row, (kind, value, row_y, end_y) in enumerate(layout, 1):
         if kind != "message":
             style = DIVIDER_STYLE if kind == "divider" else NOTE_STYLE
-            child(f"{frame_id}.{kind}-{row}", style, 8, row_y - 14, width - 16, 28, value)
+            text, depth = value
+            # Inside a fragment, stay within its borders.
+            inset = 8 + depth * SEQ_FRAGMENT_INSET + (4 if depth else 0)
+            child(f"{frame_id}.{kind}-{row}", style, inset, row_y - 14, width - 2 * inset, 28, text)
             continue
         source, target, label, reply = value
         style = MESSAGE_STYLE + ("dashed=1;endArrow=open;endFill=0;" if reply else "endArrow=block;endFill=1;")

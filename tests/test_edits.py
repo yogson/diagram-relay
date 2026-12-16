@@ -344,6 +344,53 @@ class EditTests(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), self.original)
         self.batch(before, {**base, "messages": [nest(3)]})
 
+    def test_sequence_keeps_its_height_and_participant_ids(self):
+        before = self.cli("inspect")
+        self.batch(before, {
+            "op": "add_sequence", "id": "plain",
+            "participants": [{"id": "note-1-store", "label": "Store"}, {"id": "msg-2-api", "label": "API"}],
+            "messages": [{"from": "note-1-store", "to": "msg-2-api", "label": "a"},
+                         {"from": "msg-2-api", "to": "note-1-store", "label": "b", "reply": True}]})
+        nodes = {node["id"]: node for node in self.cli("inspect", "--geometry")["nodes"]}
+        # Header, half a row, two rows and half a row, as before fragments existed.
+        self.assertEqual(nodes["plain.note-1-store"]["bounds"][3],
+                         edits.SEQ_HEADER + edits.SEQ_ROW * 3)
+        latest = self.cli("inspect")
+        error = self.batch(latest, {
+            "op": "add_sequence", "id": "taken", "participants": [{"id": "frag-1-x", "label": "X"}],
+            "messages": [{"from": "frag-1-x", "to": "frag-1-x", "label": "x"}]}, code=2)
+        self.assertEqual(error["error"], "invalid_edit")
+
+    def test_fragments_let_clicks_through_and_frame_their_dividers(self):
+        before = self.cli("inspect")
+        self.batch(before, {
+            "op": "add_sequence", "id": "retry",
+            "participants": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+            "messages": [{"fragment": "loop", "label": "until ok", "messages": [
+                {"divider": "retry"}, {"note": "backoff"}, {"from": "a", "to": "b", "label": "call"}]}]})
+        nodes = {node["id"]: node for node in self.cli("inspect", "--geometry", "--style")["nodes"]}
+        for key in ("retry.frag-1", "retry.frag-1-label"):
+            self.assertIn("pointerEvents=0", nodes[key]["style"])
+        bx, _, bw, _ = nodes["retry.frag-1"]["bounds"]
+        for key in ("retry.divider-1", "retry.note-2"):
+            x, _, w, _ = nodes[key]["bounds"]
+            self.assertTrue(bx < x and x + w < bx + bw, key)
+
+    def test_nodes_in_a_hand_made_uml_frame_still_warn_on_overlap(self):
+        def overlaps(inner):
+            xml = ('<mxfile><diagram id="d" name="D"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+                   '<mxCell id="box" vertex="1" parent="1" style="shape=umlFrame;container=1;">'
+                   '<mxGeometry x="0" y="0" width="600" height="400" as="geometry"/></mxCell>'
+                   f'<mxCell id="{inner}p" vertex="1" parent="box" value="P">'
+                   '<mxGeometry x="20" y="40" width="120" height="60" as="geometry"/></mxCell>'
+                   f'<mxCell id="{inner}q" vertex="1" parent="box" value="Q">'
+                   '<mxGeometry x="60" y="60" width="120" height="60" as="geometry"/></mxCell>'
+                   '</root></mxGraphModel></diagram></mxfile>')
+            return edits.Document(xml).model("d").overlaps()
+
+        self.assertEqual(overlaps(""), {("p", "q")})  # Nodes a user put in a UML frame
+        self.assertEqual(overlaps("box."), set())  # Cells add_sequence laid out in its frame
+
     def test_sequence_rejects_unknown_participants_without_writing(self):
         before = self.cli("inspect")
         error = self.batch(before, {
