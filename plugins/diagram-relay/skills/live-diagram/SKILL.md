@@ -26,7 +26,7 @@ The user can describe a diagram or ask for a change in plain language. The insta
 
 When the user asks for a diagram based on what other pages or files already hold, such as a context diagram from an architecture page and a board of sticky-note requirements:
 
-1. Read the sources with `inspect FILE --summary --geometry`. Nodes come top to bottom, then left to right; labels keep their lines and list items. Positions are page coordinates, so notes under the same heading or in the same column belong together. For a page cut off at 60 nodes, read it in full with `inspect --page PAGE_ID --geometry`. Another file works the same way; `recent` helps find it.
+1. Read the sources with `inspect FILE --summary --geometry`. Nodes come top to bottom, then left to right; labels keep their lines and list items. Positions are page coordinates, so notes under the same heading or in the same column belong together. A page with more than 60 nodes is cut off; read it in full with `inspect --summary --geometry --page PAGE_ID`, which keeps the same order and page coordinates. Plain `inspect --geometry` gives bounds relative to each node's group. Another file works the same way; `recent` helps find it.
 2. Put the result on a new page of the active file with `add_page` or `replace --page`, so it opens in the same tab. Leave the source pages unchanged unless the user asks otherwise.
 3. Reflect every source item in the new diagram or deliberately leave it out. In the reply, list what you left out or could not place, and name the sources you used.
 

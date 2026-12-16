@@ -688,5 +688,36 @@ class EditTests(unittest.TestCase):
         self.assertEqual(placed[3], {"Ops [box] @300,40 200x120": ["SMS alerts [sms] @320,80 160x60"]})
 
 
+    def test_summary_keeps_rows_of_slightly_misaligned_notes(self):
+        cells = "".join(
+            f'<mxCell id="{key}" value="{key.upper()}" vertex="1" parent="1">'
+            f'<mxGeometry x="{x}" y="{y}" width="160" height="80" as="geometry"/></mxCell>'
+            for key, x, y in [("b", 200, 40), ("c", 400, 40), ("a", 0, 41), ("d", 0, 160), ("e", 200, 158)])
+        self.file.write_text(
+            '<mxfile><diagram id="p" name="P"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+            f'{cells}</root></mxGraphModel></diagram></mxfile>', encoding="utf-8")
+        nodes = self.cli("inspect", "--summary")["pages"][0]["nodes"]
+        self.assertEqual(nodes, ["A [a]", "B [b]", "C [c]", "D [d]", "E [e]"])
+
+    def test_summary_of_one_page_is_complete(self):
+        cells = "".join(
+            f'<mxCell id="n{index}" value="Note {index}" vertex="1" parent="1">'
+            f'<mxGeometry x="{index % 10 * 200}" y="{index // 10 * 100}" width="160" height="80" as="geometry"/>'
+            '</mxCell>' for index in range(70))
+        self.file.write_text(
+            '<mxfile><diagram id="p" name="P"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+            f'{cells}</root></mxGraphModel></diagram>'
+            '<diagram id="q" name="Q"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+            '</root></mxGraphModel></diagram></mxfile>', encoding="utf-8")
+        cut = self.cli("inspect", "--summary")["pages"][0]["nodes"]
+        self.assertEqual((len(cut), cut[-1]), (61, "... 10 more nodes"))
+        whole = self.cli("inspect", "--summary", "--geometry", "--page", "p")["pages"]
+        self.assertEqual([page["id"] for page in whole], ["p"])
+        self.assertEqual(len(whole[0]["nodes"]), 70)
+        self.assertEqual(whole[0]["nodes"][69], "Note 69 [n69] @1800,600 160x80")
+        error = self.cli("inspect", "--summary", "--page", "missing", code=2)
+        self.assertEqual(error["error"], "unknown_page")
+
+
 if __name__ == "__main__":
     unittest.main()

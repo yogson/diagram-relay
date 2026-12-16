@@ -358,16 +358,15 @@ class Page:
         for cell in self.cells.values():
             if cell.vertex:
                 children.setdefault(cell.cell.get("parent"), []).append(cell)
-        for siblings in children.values():
-            # Top to bottom, then left to right; nodes without a position keep their file order at the end.
-            siblings.sort(key=lambda cell: (0, cell.bounds()[1], cell.bounds()[0]) if cell.bounds() else (1, 0, 0))
+        for parent_id, siblings in children.items():
+            children[parent_id] = reading_order(siblings)
         shown = 0
 
         def entries(parent_id, origin=(0.0, 0.0)):
             nonlocal shown
             result = []
             for cell in children.get(parent_id, []):
-                if shown >= limit:
+                if limit is not None and shown >= limit:
                     break
                 shown += 1
                 text = f"{cell.label() or '(no label)'} [{cell.id}]"
@@ -1073,12 +1072,33 @@ def inspect(path, page_id=None, match=None, geometry=False, style=False):
     }
 
 
-def summary(path, limit=60, geometry=False):
-    """Every page at a glance, to pick up a diagram in a new session."""
+def reading_order(cells):
+    """Rows top to bottom, each left to right. Hand-placed notes are rarely aligned to the pixel, so a
+    node joins a row when its top is above the middle of the row's first node. Nodes without a
+    position keep their file order at the end."""
+    placed = sorted((cell for cell in cells if cell.bounds()), key=lambda cell: (cell.bounds()[1], cell.bounds()[0]))
+    rows = []
+    for cell in placed:
+        x, y, _, height = cell.bounds()
+        if rows and y < rows[-1][0]:
+            rows[-1][1].append(cell)
+        else:
+            rows.append([y + max(height, 1) / 2, [cell]])
+    ordered = [cell for _, row in rows for cell in sorted(row, key=lambda cell: cell.bounds()[0])]
+    return ordered + [cell for cell in cells if not cell.bounds()]
+
+
+def summary(path, limit=60, geometry=False, page_id=None):
+    """Every page at a glance, to pick up a diagram in a new session. One named page comes in full."""
     snapshot = read_snapshot(path)
     document = Document(snapshot["xml"])
+    if page_id is not None:
+        document.model(page_id)  # Names the known pages when the ID is wrong.
+        limit = None
     pages = []
     for key, item in document.pages.items():
+        if page_id is not None and key != page_id:
+            continue
         page = document.model(key)
         pages.append({
             "id": key, "name": item.get("name", key),
@@ -1195,7 +1215,7 @@ def main(argv=None):
     read.add_argument("--style", action="store_true", help="Include draw.io styles")
     read.add_argument("--summary", action="store_true",
                       help="Outline every page: nodes in reading order nested in their groups, with edge counts; "
-                           "add --geometry for page positions")
+                           "add --geometry for page positions and --page for one whole page")
     write = commands.add_parser("apply", help="Apply a JSON batch read from stdin")
     write.add_argument("diagram", type=Path)
     replace = commands.add_parser("replace", help="Replace the file with draw.io XML read from stdin")
@@ -1207,7 +1227,7 @@ def main(argv=None):
     try:
         path = args.diagram.expanduser().resolve(strict=True)
         if args.command == "inspect" and args.summary:
-            result = summary(path, geometry=args.geometry)
+            result = summary(path, geometry=args.geometry, page_id=args.page)
         elif args.command == "inspect":
             result = inspect(path, args.page, args.match, args.geometry, args.style)
         elif args.command == "apply":
