@@ -22,10 +22,21 @@ python3 relay.py recent
 
 Lists up to 10 recently used diagrams that still exist, newest first, with their page names, last change and the link of a relay that serves them (`null` when none runs). Add `--all` for the whole list of 50.
 
+## Running relays
+
+A relay stops by itself once no editor tab has been open for 30 minutes, counting from start when no tab ever connects. Set `--idle-timeout MINUTES` when starting it to change that, or `0` to keep it until Ctrl+C. An idle stop prints `Stopped: no tab was open …`; run the same command to bring it back on the same port.
+
+```sh
+python3 relay.py running
+```
+
+Lists relays that answer for their file, with `path`, `url`, `pid` and `viewers`, the number of open tabs.
+
 ## Stop a relay
 
 ```sh
 python3 relay.py stop design.drawio
+python3 relay.py stop --all
 ```
 
 Stops the relay that serves this file, for example one that is alive but fails to save. It checks that the relay on the file's remembered port serves this very file and stops that process. Relays from before 0.8.1 do not report their process ID; the command then looks for a `relay.py` process listening on the port with `lsof`, and otherwise asks you to stop it by hand. The response is JSON with `stopped`, and `status` (`not_running`, `manual` or `still_running`) when nothing was stopped.

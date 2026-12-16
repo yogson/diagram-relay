@@ -55,6 +55,9 @@
   let moved = false
   // After every (re)connect, hold autosave until a snapshot proves the port still serves our file.
   let confirmed = false
+  // When the relay went away. It stops by itself once no tab is open, or with its agent session.
+  let lostAt = null
+  const STOPPED_AFTER_MS = 30000
   let invalid = false
   let ready = false
   let failed = false
@@ -92,6 +95,14 @@
       "Could not write the file · draft not saved · check the file, then Retry",
       "Не удалось записать файл · черновик не сохранён · проверьте файл и нажмите «Повторить»")
     else if (saveError) text = local("Autosave failed · draft not saved", "Ошибка автосохранения · черновик не сохранён")
+    else if (!connected && lostAt !== null && Date.now() - lostAt >= STOPPED_AFTER_MS) {
+      const name = fileLabel.textContent || local("this diagram", "эту диаграмму")
+      text = draft
+        ? local("Relay stopped · draft not saved · download it, then ask the agent to reopen " + name,
+          "Relay остановлен · черновик не сохранён · скачайте его и попросите агента снова открыть " + name)
+        : local("Relay stopped · ask the agent to reopen " + name + " · this tab reconnects",
+          "Relay остановлен · попросите агента снова открыть " + name + " · вкладка переподключится")
+    }
     else if (!connected) text = draft ? local("Offline · draft not saved", "Нет связи · черновик не сохранён")
       : local("Connecting to file…", "Подключение к файлу…")
     else if (invalid) text = local("Waiting for valid XML", "Жду корректный XML")
@@ -335,8 +346,16 @@
   })
 
   const stream = new EventSource("/events")
-  stream.onopen = () => { connected = true; confirmed = false; status() }
-  stream.onerror = () => { connected = false; confirmed = false; status() }
+  stream.onopen = () => { connected = true; confirmed = false; lostAt = null; status() }
+  stream.onerror = () => {
+    connected = false
+    confirmed = false
+    if (lostAt === null) {
+      lostAt = Date.now()
+      setTimeout(status, STOPPED_AFTER_MS + 100)
+    }
+    status()
+  }
   stream.addEventListener("invalid", () => { invalid = true; status() })
   stream.addEventListener("diagram", event => {
     const snapshot = JSON.parse(event.data)

@@ -22,7 +22,16 @@ The user can describe a diagram or ask for a change in plain language. The insta
    - When an edit result contains `"relay": "stopped"`, the relay ended without being stopped with Ctrl+C, so an open tab no longer receives changes. If you started or attached to the relay in this conversation and the user has not asked to stop it, start it again with the same command; the open tab reconnects. Otherwise mention it once and continue editing the file.
 3. **Open the editor once.** Open one tab with that URL if the host supports it, otherwise share the URL. When the relay came back on the file's previous port, the user's open tab reconnects: say so instead of opening another tab. The viewer passes the XML to the draw.io frame at embed.diagrams.net. If the user requires fully offline operation, work on the file only and explain that limit. Keep the active file path and viewer URL in context, and mention the URL once rather than in every reply.
 4. **Get oriented in an existing file.** Run `inspect FILE --summary` once. It outlines every page with nodes nested in their groups, as `label [id]` in reading order. Add `--geometry` when the position matters. Then use `inspect --page` or `--match` for the part you edit.
-5. **Edit.** Choose the editing method for each follow-up using the rules below. Save to the same file so the open viewer receives the change. When the user ends a session, stop only its own server process.
+5. **Edit.** Choose the editing method for each follow-up using the rules below. Save to the same file so the open viewer receives the change.
+
+## Relay lifecycle
+
+The relay stops by itself 30 minutes after the last editor tab closes, or 30 minutes after start if no tab ever connects. An open tab keeps it alive, so the user can keep drawing after the conversation ends. You do not need to stop it when the work is done, and you cannot rely on reaching that point anyway.
+
+- **Before you show the diagram or share its URL, run the start command again.** It attaches to a running relay or starts one on the file's previous port, so a URL from earlier in the conversation stays valid and an open tab reconnects. Edits with `apply` and `replace` work on the file without a relay.
+- A start that ends with a `Stopped: no tab was open` line means the relay timed out; that is expected and not an error.
+- `relay.py running` lists the relays that run, with their file, URL and number of open tabs. Stop one with `relay.py stop FILE`, or all with `relay.py stop --all`, when the user asks or a relay is broken.
+- Pass `--idle-timeout MINUTES` to change the timeout, or `0` to never stop, only when the user asks.
 
 ## Build a diagram from other pages
 

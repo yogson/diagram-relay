@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,7 +16,15 @@ import registry
 
 ASSETS = Path(__file__).parent
 POLL_SECONDS = 0.075
-HEARTBEAT_SECONDS = 10
+IDLE_MINUTES = 30
+
+
+def heartbeat_seconds():
+    # The heartbeat is how the relay notices a closed tab. Tests shorten it.
+    try:
+        return max(0.1, float(os.environ.get("DIAGRAM_RELAY_HEARTBEAT", 10)))
+    except ValueError:
+        return 10.0
 MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -64,6 +73,7 @@ def events(path):
     # Lets an open tab notice that its port now serves another file.
     file_id = hashlib.sha256(os.fsencode(str(path))).hexdigest()[:16]
     last_sent = time.monotonic()
+    heartbeat = heartbeat_seconds()
     invalid = False
     while True:
         try:
@@ -79,7 +89,7 @@ def events(path):
             if not invalid:
                 invalid = True
                 yield "invalid", {}
-        if time.monotonic() - last_sent >= HEARTBEAT_SECONDS:
+        if time.monotonic() - last_sent >= heartbeat:
             yield "ping", {}
             last_sent = time.monotonic()
         time.sleep(POLL_SECONDS)
@@ -89,6 +99,35 @@ class Server(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second socket bind a port that is still in use, which would
     # split a remembered port between two relays. Bind exclusively there and fall back to a free port.
     allow_reuse_address = os.name != "nt"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.lock = threading.Lock()
+        self.viewers = 0
+        self.idle_since = time.monotonic()
+        self.stopped_idle = False
+        self.stopping = threading.Event()
+
+    def viewer_joined(self):
+        with self.lock:
+            self.viewers += 1
+
+    def viewer_left(self):
+        with self.lock:
+            self.viewers -= 1
+            if self.viewers == 0:
+                self.idle_since = time.monotonic()
+
+    def watch_idle(self, minutes):
+        """Stop once no tab has been connected for this long. An open tab keeps the relay alive."""
+        timeout = minutes * 60
+        while not self.stopping.wait(max(0.2, min(5.0, timeout / 5))):
+            with self.lock:
+                idle = self.viewers == 0 and time.monotonic() - self.idle_since >= timeout
+            if idle:
+                self.stopped_idle = True
+                self.shutdown()
+                return
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -150,7 +189,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         elif self.path == "/status":
-            body = json.dumps({"path": str(self.server.diagram), "pid": os.getpid()}, ensure_ascii=False).encode()
+            body = json.dumps({"path": str(self.server.diagram), "pid": os.getpid(),
+                               "viewers": self.server.viewers}, ensure_ascii=False).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
@@ -163,6 +203,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
+            self.server.viewer_joined()
             try:
                 self.wfile.write(b"retry: 1000\n\n")
                 for event, payload in events(self.server.diagram):
@@ -171,6 +212,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
             except (ConnectionError, TimeoutError):
                 return
+            finally:
+                self.server.viewer_left()
         else:
             self.send_error(404)
 
@@ -182,19 +225,24 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog="Use 'relay.py inspect --help', 'relay.py apply --help' or 'relay.py replace --help' for file edits. "
-               "'relay.py recent' lists recently used diagrams; 'relay.py stop FILE' stops the relay serving a file.",
+               "'relay.py recent' lists recently used diagrams, 'relay.py running' the relays that run, "
+               "'relay.py stop FILE' or 'relay.py stop --all' stops them.",
     )
     parser.add_argument("diagram", type=Path, help="Local UTF-8 draw.io XML file")
     parser.add_argument("--port", type=int,
                         help="Loopback port (0 selects a free port). By default the file's previous port, "
                              "so an open tab reconnects, or a free port for a new file")
     parser.add_argument("--open", action="store_true", help="Open the draw.io editor in the default browser")
+    parser.add_argument("--idle-timeout", type=float, default=IDLE_MINUTES, metavar="MINUTES",
+                        help=f"Stop after this many minutes without an open tab (default {IDLE_MINUTES}, 0 never stops)")
     args = parser.parse_args()
     path = args.diagram.expanduser().resolve()
     if not path.is_file():
         parser.error(f"Cannot find a file at {path}")
     if args.port is not None and not 0 <= args.port <= 65535:
         parser.error("Choose a port between 0 and 65535")
+    if not args.idle_timeout >= 0:
+        parser.error("Choose an idle timeout of 0 minutes or more")
     previous = registry.port(path)
     # An explicit --port 0 asks for a fresh relay, so only a remembered or named port can attach.
     running = registry.live_url(path, previous if args.port is None else args.port)
@@ -227,7 +275,12 @@ def main():
         url = f"http://{server.authority}/"
         registry.remember(path, port=server.server_port, closed=False)
         print(url, flush=True)
-        print(f"Watching {path}. Press Ctrl+C to stop.", flush=True)
+        if args.idle_timeout:
+            print(f"Watching {path}. Stops {args.idle_timeout:g} minutes after the last tab closes, "
+                  "or press Ctrl+C.", flush=True)
+            threading.Thread(target=server.watch_idle, args=(args.idle_timeout,), daemon=True).start()
+        else:
+            print(f"Watching {path}. Press Ctrl+C to stop.", flush=True)
         if args.open:
             webbrowser.open(url)
         try:
@@ -235,6 +288,12 @@ def main():
         except KeyboardInterrupt:
             # Stopped on purpose: edits should not ask the agent to bring it back.
             registry.remember(path, closed=True)
+        finally:
+            server.stopping.set()
+        if server.stopped_idle:
+            registry.remember(path, closed=True)
+            print(f"Stopped: no tab was open for {args.idle_timeout:g} minutes. Run the same command to "
+                  "show the diagram again; a tab on this port reconnects.", flush=True)
 
 
 def listening_relays(number):
@@ -255,23 +314,29 @@ def listening_relays(number):
     return pids
 
 
-def stop(argv):
-    """Stop the relay serving a file, such as one that is alive but fails to save."""
+def running():
+    """Relays that answer on their remembered port for their own file."""
+    relays = []
+    for key in registry.load():
+        number = registry.port(key)
+        data = registry.status(number)
+        if data and data.get("path") == key:
+            relays.append({"path": key, "url": f"http://127.0.0.1:{number}/", "pid": data.get("pid"),
+                           "viewers": data.get("viewers")})
+    return {"relays": relays}
+
+
+def stop_file(path):
     import signal
 
-    parser = argparse.ArgumentParser(prog="relay.py stop", description=stop.__doc__)
-    parser.add_argument("diagram", type=Path)
-    path = parser.parse_args(argv).diagram.expanduser().resolve()
     number = registry.port(path)
     data = registry.status(number)
     if not data or data.get("path") != str(path):
-        print(json.dumps({"stopped": False, "status": "not_running"}))
-        return 0
+        return {"path": str(path), "stopped": False, "status": "not_running"}, 0
     pids = [data["pid"]] if isinstance(data.get("pid"), int) else listening_relays(number)
     if not pids:
-        print(json.dumps({"stopped": False, "status": "manual", "port": number, "message":
-                          f"Stop the relay on port {number} by hand, for example with Ctrl+C in its terminal"}))
-        return 2
+        return {"path": str(path), "stopped": False, "status": "manual", "port": number, "message":
+                f"Stop the relay on port {number} by hand, for example with Ctrl+C in its terminal"}, 2
     for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)
@@ -281,17 +346,34 @@ def stop(argv):
     while registry.live_url(path, number) and time.monotonic() < deadline:
         time.sleep(0.1)
     if registry.live_url(path, number):
-        print(json.dumps({"stopped": False, "status": "still_running", "port": number, "pids": pids}))
-        return 2
+        return {"path": str(path), "stopped": False, "status": "still_running", "port": number, "pids": pids}, 2
     # Stopped on purpose, so edits do not ask to bring it back.
     registry.remember(path, closed=True)
-    print(json.dumps({"stopped": True, "port": number, "pids": pids}))
-    return 0
+    return {"path": str(path), "stopped": True, "port": number, "pids": pids}, 0
+
+
+def stop(argv):
+    """Stop the relay serving a file, such as one that is alive but fails to save, or every relay."""
+    parser = argparse.ArgumentParser(prog="relay.py stop", description=stop.__doc__)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("diagram", type=Path, nargs="?")
+    target.add_argument("--all", action="store_true", help="Stop every running relay")
+    args = parser.parse_args(argv)
+    if args.all:
+        results = [stop_file(Path(item["path"])) for item in running()["relays"]]
+        print(json.dumps({"relays": [result for result, _ in results]}, ensure_ascii=False))
+        return max((code for _, code in results), default=0)
+    result, code = stop_file(args.diagram.expanduser().resolve())
+    print(json.dumps({key: value for key, value in result.items() if key != "path"}, ensure_ascii=False))
+    return code
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "stop":
         sys.exit(stop(sys.argv[2:]))
+    if sys.argv[1:] == ["running"]:
+        print(json.dumps(running(), ensure_ascii=False, indent=1))
+        sys.exit(0)
     if sys.argv[1:] in (["recent"], ["recent", "--all"]):
         print(json.dumps(registry.recent(registry.LIMIT if "--all" in sys.argv else 10),
                          ensure_ascii=False, indent=1))
