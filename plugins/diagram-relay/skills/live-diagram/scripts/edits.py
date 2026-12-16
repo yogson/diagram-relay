@@ -14,6 +14,7 @@ import re
 import stat
 import sys
 import tempfile
+import textwrap
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 import zlib
@@ -110,6 +111,11 @@ SEQ_ROW = 44
 SEQ_LIFELINE_WIDTH = 140
 SEQ_MAX_ITEMS = 200
 SEQ_MAX_PARTICIPANTS = 12
+SEQ_GAP = 180  # Least distance between neighbouring lifelines
+SEQ_MAX_LABEL = 400  # A longer message label overhangs instead of pushing the lifelines further apart
+SEQ_NOTE_WIDTH = 180
+SEQ_TEXT = re.compile(r"(note|divider)-[0-9]+")
+SEQ_PART = re.compile(r"frag-([0-9]+)(?:-else-([0-9]+))?(-label)?")  # The box of a fragment, its lines and labels
 SEQ_RESERVED = re.compile(r"(msg|divider|note)-[0-9]+|frag-[0-9]+(-.*)?")  # IDs of generated rows
 SEQ_FRAGMENTS = {"alt", "opt", "loop", "par", "break", "critical"}
 SEQ_ELSE_FRAGMENTS = {"alt", "par"}  # Fragments with more than one section
@@ -130,6 +136,8 @@ FRAGMENT_STYLE = ("shape=umlFrame;whiteSpace=wrap;html=1;fillColor=none;strokeCo
                   "fontSize=12;fontStyle=1;width=60;height=20;pointerEvents=0;")
 CONDITION_STYLE = ("text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;spacingLeft=4;"
                    "fontSize=12;fontColor=#334155;strokeColor=none;fillColor=none;pointerEvents=0;")
+SEQ_NOTE_STYLE = ("shape=note;size=10;whiteSpace=wrap;html=1;align=left;verticalAlign=middle;spacingLeft=6;"
+                  "spacingRight=4;fontSize=11;fontColor=#172033;fillColor=#FEF9C3;strokeColor=#CA8A04;")
 SECTION_STYLE = "line;html=1;dashed=1;strokeWidth=1;strokeColor=#64748B;fillColor=none;pointerEvents=0;"
 
 
@@ -548,6 +556,8 @@ class Page:
                 children.setdefault(cell.cell.get("parent"), []).append(cell)
         for parent_id, siblings in children.items():
             children[parent_id] = reading_order(siblings)
+        # A sequence diagram is one entry here; `summary` lists its rows as steps.
+        sequences = {cell.id for cell in self.cells.values() if is_sequence(self, cell)}
         shown = 0
 
         def entries(parent_id, origin=(0.0, 0.0)):
@@ -564,7 +574,7 @@ class Page:
                     position = (origin[0] + bounds[0], origin[1] + bounds[1])
                     if geometry:
                         text += f" @{position[0]:g},{position[1]:g} {bounds[2]:g}x{bounds[3]:g}"
-                nested = entries(cell.id, position)
+                nested = [] if cell.id in sequences else entries(cell.id, position)
                 result.append({text: nested} if nested else text)
             return result
 
@@ -572,7 +582,8 @@ class Page:
         result = [entry for layer in layers for entry in entries(layer)]
         # Count what the walk can reach: edge labels are vertices too, but they live inside edges.
         def reachable(parent_id):
-            return sum(1 + reachable(cell.id) for cell in children.get(parent_id, []))
+            return sum(1 + (0 if cell.id in sequences else reachable(cell.id))
+                       for cell in children.get(parent_id, []))
 
         total = sum(reachable(layer) for layer in layers)
         if total > shown:
@@ -1151,9 +1162,13 @@ def set_edge(page, operation):
     if not set(operation) & set(options):
         raise EditError("Give at least one of " + ", ".join(options))
     changed = False
+    frame = sequence_frame(page, cell)
     for key, end in (("from", "source"), ("to", "target")):
         if key in operation:
-            node = page.vertex(string(operation[key], key))
+            name = string(operation[key], key)
+            if frame is not None:  # A message of a sequence diagram: its ends are participants
+                name = Sequence(page, frame).lane(name)
+            node = page.vertex(name)
             if cell.cell.get(end) != node.id:
                 cell.cell.set(end, node.id)
                 changed = True
@@ -1171,6 +1186,11 @@ def set_edge(page, operation):
             changed = set_side(cell, prefix, side(operation, key, release=True)) or changed
     if "points" in operation:
         changed = set_points(page, cell, bend_points(operation["points"])) or changed
+    if frame is not None and changed:
+        if "dashed" in operation:  # A dashed message is a reply, with an open arrow
+            reply = operation["dashed"]
+            cell.update_style({"endArrow": "open" if reply else "block", "endFill": int(not reply)})
+        Sequence(page, frame).draw()
     return {"id": cell.id} if changed else None
 
 
@@ -1188,7 +1208,16 @@ def set_label(page, operation):
     cell = page.get(string(operation["id"], "id"))
     if not (cell.vertex or cell.edge):
         raise EditError("Only nodes and connections have editable labels")
-    changed = cell.set_label(renamed(cell, label_value(operation["label"])))
+    label = label_value(operation["label"])
+    frame = sequence_frame(page, cell)
+    if frame is not None and re.fullmatch(r"frag-.*-label", cell.id[len(frame.id) + 1:]):
+        label = guard(label)
+    changed = cell.set_label(renamed(cell, label))
+    if changed and is_sequence(page, cell):
+        cell.update_style({"width": max(120, len(label) * 8 + 40)})  # The title tab
+        frame = cell
+    if changed and frame is not None:
+        Sequence(page, frame).draw()  # A longer label needs more room
     return {"id": cell.id} if changed else None
 
 
@@ -1219,6 +1248,10 @@ def remove(page, operation):
     if type(cascade) is not bool:
         raise EditError("cascade must be a boolean")
     removing = {cell.id}
+    frame = sequence_frame(page, cell)
+    if frame is not None:
+        removing |= sequence_dependents(page, frame, cell, cascade)
+    before = set(page.cells)
     while True:
         dependents = {other.id for other in page.cells.values() if other.id not in removing
                       and any(other.cell.get(key) in removing for key in ("parent", "source", "target"))}
@@ -1230,7 +1263,9 @@ def remove(page, operation):
         removing.update(dependents)
     for cell_id in removing:
         page.root.remove(page.cells.pop(cell_id).element)
-    return {"id": cell.id, "removed": sorted(removing)}
+    if frame is not None and is_sequence(page, frame):
+        Sequence(page, frame).draw()  # The rows below move up; a fragment left empty goes too
+    return {"id": cell.id, "removed": sorted(before - set(page.cells))}
 
 
 def table_html(title, rows):
@@ -1501,6 +1536,600 @@ def flag(item, name):
     return value
 
 
+def is_sequence(page, frame):
+    """A frame that `add_sequence` drew: a UML frame holding lifelines named after it."""
+    if not (frame.vertex and frame.style_value("shape") == "umlFrame" and frame.style_value("container") == "1"):
+        return False
+    return any(cell.cell.get("parent") == frame.id and cell.style_value("shape") == "umlLifeline"
+               and cell.id.startswith(frame.id + ".") for cell in page.cells.values())
+
+
+def sequence_frame(page, cell):
+    """The frame of the sequence diagram that lays this cell out, or None."""
+    frame = page.cells.get(cell.cell.get("parent"))
+    return frame if frame is not None and is_sequence(page, frame) else None
+
+
+def sequence_dependents(page, frame, cell, cascade):
+    """What goes with a removed part of a sequence diagram, beyond the cells attached to it."""
+    sequence = Sequence(page, frame)
+    if cell.id in sequence.lanes:
+        if len(sequence.lanes) == 1:
+            raise EditError("A sequence needs a participant; remove its frame to remove all of it")
+        own = set()
+
+        def notes(rows):
+            for row in rows:
+                if row.get("over") == [cell.id]:
+                    own.add(row["id"])  # A note over this participant alone
+                for section in row.get("sections", ()):
+                    notes(section["rows"])
+
+        notes(sequence.rows)
+        return own
+    inside = set()
+
+    def collect(rows, found):
+        for row in rows:
+            if found:
+                inside.add(row["id"])
+            for section in row.get("sections", ()):
+                collect(section["rows"], found or row["id"] == cell.id)
+
+    if cascade:  # A fragment goes with the rows in it; without cascade only its box goes
+        collect(sequence.rows, False)
+    return inside
+
+
+def lane_gaps(count, needs):
+    """Distances between neighbouring lifelines. Each need is (first lane, last lane, width): a label
+    between those two lanes that wide. Only the lanes a long label spans move apart."""
+    gaps = [SEQ_GAP] * (count - 1)
+    for first, last, width in sorted(needs, key=lambda need: need[1] - need[0]):
+        short = width - sum(gaps[first:last])
+        if short > 0:
+            for index in range(first, last):
+                gaps[index] += math.ceil(short / (last - first))
+    return gaps
+
+
+def longest_line(text):
+    return max((len(line) for line in text.split("\n")), default=0)
+
+
+def wrapped_lines(text, width, char_width):
+    """How many lines a text takes in a box that wide."""
+    columns = max(8, int(width / char_width))
+    return sum(len(textwrap.wrap(line, columns)) or 1 for line in text.split("\n"))
+
+
+def guard(text):
+    """A condition reads as [condition], the UML way."""
+    text = label_value(text)
+    return text if not text or text.startswith("[") else f"[{text}]"
+
+
+class Sequence:
+    """A sequence diagram as its frame shows it now: the lifelines from left to right and the rows
+    from top to bottom, fragments holding the rows inside them. It is read from the cells, so what
+    the user changed in the editor counts. `draw` lays the frame out again from the rows."""
+
+    def __init__(self, page, frame):
+        self.page, self.frame, self.prefix = page, frame, frame.id + "."
+        children = [cell for cell in page.cells.values() if cell.cell.get("parent") == frame.id]
+        lanes = [cell for cell in children
+                 if cell.vertex and cell.style_value("shape") == "umlLifeline" and cell.bounds() is not None]
+        self.lanes = [cell.id for cell in sorted(lanes, key=lambda cell: cell.bounds()[0])]
+        self.numbers = {"row": 0, "frag": 0}  # The highest numbers in the IDs of generated cells
+        self.used = set()
+        self.rows = self.read(children)
+
+    def name(self, cell_id):
+        """The ID without the frame's prefix, as requests and outlines name participants and rows."""
+        return cell_id[len(self.prefix):] if cell_id.startswith(self.prefix) else cell_id
+
+    def full(self, cell_id):
+        return self.prefix + cell_id if self.prefix + cell_id in self.page.cells else cell_id
+
+    def centre(self, lane):
+        x, _, width, _ = self.page.cells[lane].bounds()
+        return x + width / 2
+
+    def read(self, children):
+        lanes = set(self.lanes)
+        parts = {}  # Fragment number -> its box, lines and labels
+        found = []
+        for cell in children:
+            name = self.name(cell.id) if cell.id.startswith(self.prefix) else ""
+            number = re.fullmatch(r"(msg|note|divider|frag)-([0-9]+).*", name)
+            if number:
+                counter = "frag" if number[1] == "frag" else "row"
+                self.numbers[counter] = max(self.numbers[counter], int(number[2]))
+            if cell.edge:
+                source, target = cell.cell.get("source"), cell.cell.get("target")
+                if source in lanes and target in lanes:
+                    _, top, _, height = self.page.cells[source].bounds()
+                    try:
+                        at = top + float(cell.style_value("exitY") or 0) * height
+                    except ValueError:
+                        at = top
+                    found.append({"type": "message", "id": cell.id, "from": source, "to": target,
+                                  "label": cell.label(), "reply": cell.style_value("dashed") == "1", "at": at})
+            elif cell.id in lanes or cell.bounds() is None:
+                continue
+            elif SEQ_TEXT.fullmatch(name):
+                x, y, width, _ = cell.bounds()
+                row = {"type": name.split("-")[0], "id": cell.id, "text": cell.label(), "at": y + 14}
+                if cell.style_value("shape") == "note" and self.lanes:
+                    row["over"] = ([lane for lane in self.lanes if x <= self.centre(lane) <= x + width]
+                                   or [min(self.lanes, key=lambda lane: abs(self.centre(lane) - x - width / 2))])
+                found.append(row)
+            else:
+                part = SEQ_PART.fullmatch(name)
+                if part:
+                    parts.setdefault(int(part[1]), {})[(part[2], bool(part[3]))] = cell
+        boxes = []
+        for cells in parts.values():
+            box = cells.get((None, False))
+            if box is None:
+                continue
+            _, top, _, height = box.bounds()
+            label = cells.get((None, True))
+            sections = [{"id": None, "label": label.label() if label else "", "rows": [], "at": top}]
+            lines = [(key, cell) for (key, is_label), cell in cells.items() if key is not None and not is_label]
+            for key, line in sorted(lines, key=lambda item: item[1].bounds()[1]):
+                label = cells.get((key, True))
+                sections.append({"id": line.id, "label": label.label() if label else "", "rows": [],
+                                 "at": line.bounds()[1] + 4})
+            boxes.append({"type": "fragment", "id": box.id, "kind": box.label(), "sections": sections,
+                          "at": top, "bottom": top + height})
+        boxes.sort(key=lambda box: (box["at"], -box["bottom"]))  # A box comes after the ones around it
+        rows = []
+
+        def place(row, around):
+            """Put a row into the innermost fragment section around it."""
+            home = rows
+            for box in around:
+                inside = (box["at"] <= row["at"] and row["bottom"] <= box["bottom"] if row["type"] == "fragment"
+                          else box["at"] < row["at"] < box["bottom"])
+                if inside:
+                    home = [section for section in box["sections"] if section["at"] <= row["at"]][-1]["rows"]
+            home.append(row)
+
+        for index, box in enumerate(boxes):
+            place(box, boxes[:index])
+        for row in found:
+            place(row, boxes)
+
+        def sort(rows):
+            rows.sort(key=lambda row: row["at"])
+            for row in rows:
+                for section in row.get("sections", ()):
+                    sort(section["rows"])
+
+        sort(rows)
+        return rows
+
+    # Reading a request
+
+    def new(self, kind):
+        counter = "frag" if kind == "frag" else "row"
+        while True:
+            self.numbers[counter] += 1
+            cell_id = f"{self.prefix}{kind}-{self.numbers[counter]}"
+            if cell_id not in self.page.cells:
+                return cell_id
+
+    def lane(self, key, index=None):
+        cell_id = self.full(key)
+        if cell_id not in self.lanes:
+            details = {} if index is None else {"item": index}
+            raise EditError(f"Unknown participant {key!r}", "unknown_cell",
+                            participants=[self.name(lane) for lane in self.lanes], **details)
+        return cell_id
+
+    def add_lane(self, participant, index):
+        """Add a lifeline; `after` or `before` names the participant it stands next to."""
+        if not isinstance(participant, dict):
+            raise EditError("Each participant must be an object", participant=index)
+        fields(participant, ("id", "label"), ("kind", "after", "before"))
+        key = string(participant["id"], "participant id")
+        if (not ID_PATTERN.fullmatch(key) or self.prefix + key in self.page.cells
+                or SEQ_RESERVED.fullmatch(key)):
+            raise EditError(f"Invalid, reserved or duplicate participant ID {key!r}", participant=index)
+        if "after" in participant and "before" in participant:
+            raise EditError("Give after or before, not both", participant=index)
+        at = len(self.lanes)
+        for side, shift in (("after", 1), ("before", 0)):
+            if side in participant:
+                at = self.lanes.index(self.lane(string(participant[side], side))) + shift
+        if len(self.lanes) >= SEQ_MAX_PARTICIPANTS:
+            raise EditError(f"A sequence holds at most {SEQ_MAX_PARTICIPANTS} participants")
+        style = LIFELINE_STYLE + style_colors(string(participant.get("kind", "service"), "kind"))
+        cell = self.box(self.prefix + key, style, label_value(participant["label"]),
+                        (0, SEQ_TOP, SEQ_LIFELINE_WIDTH, SEQ_HEADER))
+        self.lanes.insert(at, cell.id)
+        return cell.id
+
+    def parse(self, entries, depth=0, top=None):
+        """Rows for the `messages` of a request, with the IDs their cells will get."""
+        if not isinstance(entries, list) or not entries:
+            raise EditError("messages must be a non-empty array", **({} if top is None else {"item": top}))
+        rows = []
+        for position_, item in enumerate(entries):
+            index = position_ if top is None else top
+            if not isinstance(item, dict):
+                raise EditError("Each message must be an object", item=index)
+            try:
+                if "move" in item:
+                    fields(item, ("move",))
+                    rows += self.take(item["move"], depth)
+                elif "fragment" in item:
+                    rows.append(self.parse_fragment(item, index, depth))
+                elif "divider" in item:
+                    fields(item, ("divider",))
+                    rows.append({"type": "divider", "id": self.new("divider"), "text": label_value(item["divider"])})
+                elif "note" in item:
+                    fields(item, ("note",), ("over",))
+                    row = {"type": "note", "id": self.new("note"), "text": label_value(item["note"])}
+                    if "over" in item:
+                        over = item["over"] if isinstance(item["over"], list) else [item["over"]]
+                        if not over:
+                            raise EditError("over names one participant or a list of them")
+                        lanes = {self.lane(string(key, "over"), index) for key in over}
+                        row["over"] = [lane for lane in self.lanes if lane in lanes]
+                    rows.append(row)
+                else:
+                    fields(item, ("from", "to"), ("label", "reply"))
+                    ends = [self.lane(string(item[end], end), index) for end in ("from", "to")]
+                    rows.append({"type": "message", "id": self.new("msg"), "from": ends[0], "to": ends[1],
+                                 "label": label_value(item.get("label", "")), "reply": flag(item, "reply")})
+            except EditError as error:
+                error.details.setdefault("item", index)
+                raise
+        return rows
+
+    def parse_fragment(self, item, index, depth):
+        fields(item, ("fragment", "messages"), ("label", "else"))
+        kind = string(item["fragment"], "fragment")
+        if kind not in SEQ_FRAGMENTS:
+            raise EditError(f"fragment must be one of {sorted(SEQ_FRAGMENTS)}", item=index)
+        if depth >= SEQ_MAX_DEPTH:
+            raise EditError(f"Fragments nest at most {SEQ_MAX_DEPTH} deep", item=index)
+        others = item.get("else", [])
+        if not isinstance(others, list) or (others and kind not in SEQ_ELSE_FRAGMENTS):
+            raise EditError(f"else is a list of sections, only for {sorted(SEQ_ELSE_FRAGMENTS)}", item=index)
+        box = self.new("frag")
+        sections = [{"id": None, "label": guard(item.get("label", "")),
+                     "rows": self.parse(item["messages"], depth + 1, index)}]
+        for part, section in enumerate(others, 1):
+            if not isinstance(section, dict):
+                raise EditError("Each else section must be an object", item=index)
+            fields(section, ("messages",), ("label",))
+            sections.append({"id": f"{box}-else-{part}", "label": guard(section.get("label", "")),
+                             "rows": self.parse(section["messages"], depth + 1, index)})
+        return {"type": "fragment", "id": box, "kind": kind, "sections": sections}
+
+    def branch(self, rows, place, depth, item):
+        """Open a new section of an `alt` or `par` at the place: after the fragment as its last
+        section, or inside one of its sections, which ends there. What follows goes into the new one."""
+        fields(item, ("else", "messages"))
+        index = rows.index(place)
+        before = rows[index - 1] if index else None
+
+        def holder(found):
+            for row in found:
+                for number, section in enumerate(row.get("sections", ())):
+                    if section["rows"] is rows:
+                        return row, number
+                    hit = holder(section["rows"])
+                    if hit:
+                        return hit
+            return None
+
+        inside = holder(self.rows)
+        if before is not None and before.get("kind") in SEQ_ELSE_FRAGMENTS:
+            fragment, at, tail = before, len(before["sections"]), []
+            depth += 1
+            rows.remove(place)
+        elif inside and inside[0]["kind"] in SEQ_ELSE_FRAGMENTS:
+            fragment, at = inside[0], inside[1] + 1
+            tail = rows[index + 1:]
+            del rows[index:]
+        else:
+            raise EditError("else adds a section to an alt or a par: place it after that fragment or after a step in it")
+        number = 1
+        while f"{fragment['id']}-else-{number}" in self.page.cells or any(
+                section["id"] == f"{fragment['id']}-else-{number}" for section in fragment["sections"]):
+            number += 1
+        section = {"id": f"{fragment['id']}-else-{number}", "label": guard(item["else"]),
+                   "rows": self.parse(item["messages"], depth) + [place] + tail}
+        fragment["sections"].insert(at, section)
+        return section["rows"], depth, section["id"]
+
+    def take(self, value, depth):
+        """Take rows that are there out of their place, for a request that moves them: one step, or
+        the steps from the first through the last of a pair. A fragment moves with what is in it."""
+        ends = value if isinstance(value, list) else [value]
+        if len(ends) not in (1, 2) or not all(isinstance(end, str) and end for end in ends):
+            raise EditError("move names a step, or the first and the last of a run of steps")
+        rows, first, _ = self.slot(ends[0], False)
+        others, last, _ = self.slot(ends[-1], False)
+        if others is not rows or last < first or any("type" not in row for row in (rows[first], rows[last])):
+            raise EditError("move takes steps of one section, the first above the last")
+        taken = [row for row in rows[first:last + 1] if row["type"] != "slot"]
+        rows[first:last + 1] = [row for row in rows[first:last + 1] if row["type"] == "slot"]
+
+        def height(row):
+            return 1 + max((height(inner) for section in row["sections"] for inner in section["rows"]),
+                           default=0) if row["type"] == "fragment" else 0
+
+        if any(depth + height(row) > SEQ_MAX_DEPTH for row in taken):
+            raise EditError(f"Fragments nest at most {SEQ_MAX_DEPTH} deep")
+        return taken
+
+    def slot(self, cell_id, after):
+        """Where new rows go: the list, the index in it and the fragment depth there."""
+        cell_id = self.full(cell_id)
+
+        def search(rows, depth):
+            for index, row in enumerate(rows):
+                if row["id"] == cell_id:
+                    return rows, index + after, depth
+                sections = row.get("sections", ())
+                for number, section in enumerate(sections):
+                    if section["id"] == cell_id:  # The line that opens a section
+                        return ((section["rows"], 0, depth + 1) if after
+                                else (sections[number - 1]["rows"], len(sections[number - 1]["rows"]), depth + 1))
+                    hit = search(section["rows"], depth + 1)
+                    if hit:
+                        return hit
+            return None
+
+        hit = search(self.rows, 0)
+        if hit is None:
+            raise EditError(f"{cell_id!r} is not a row of this sequence", "unknown_cell")
+        return hit
+
+    # Laying out
+
+    def prune(self, rows):
+        """Drop the sections and fragments that removals left empty."""
+        kept = []
+        for row in rows:
+            if row["type"] == "fragment":
+                sections = row["sections"]
+                for section in sections:
+                    section["rows"] = self.prune(section["rows"])
+                filled = [section for section in sections[1:] if section["rows"]]
+                if not sections[0]["rows"] and filled:
+                    # The first branch is gone: the next one takes its place under the header.
+                    sections[0]["rows"], sections[0]["label"] = filled[0]["rows"], filled[0]["label"]
+                    row["relabel"] = True
+                    filled = filled[1:]
+                row["sections"] = [sections[0]] + filled
+                if not sections[0]["rows"]:
+                    continue
+            kept.append(row)
+        return kept
+
+    def layout(self):
+        """Where everything goes: lifelines by the labels between them, rows from the top down."""
+        self.rows = self.prune(self.rows)
+        lane_index = {lane: index for index, lane in enumerate(self.lanes)}
+        last = len(self.lanes) - 1
+        half = SEQ_LIFELINE_WIDTH // 2
+        title = self.frame.label()
+        needs = []
+        reach = half + SEQ_PAD  # From the centre of the last lifeline to the right edge of the frame
+        whole = max(120, len(title) * 8 + 40) + SEQ_PAD
+        count = 0
+
+        def measure(rows, depth):
+            nonlocal reach, whole, count
+            for row in rows:
+                count += 1
+                if row["type"] == "message":
+                    text = min(SEQ_MAX_LABEL, math.ceil(longest_line(row["label"]) * 6.5) + 44)
+                    first, second = sorted((lane_index[row["from"]], lane_index[row["to"]]))
+                    if first != second:
+                        needs.append((first, second, text))
+                    elif first < last:  # The label of a loop stands to the right of it
+                        needs.append((first, first + 1, text + 16))
+                    else:
+                        reach = max(reach, text + 20)
+                elif row["type"] == "fragment":
+                    inset = 8 + depth * SEQ_FRAGMENT_INSET
+                    for number, section in enumerate(row["sections"]):
+                        count += 1
+                        whole = max(whole, len(section["label"]) * 7 + (16 if number else 80) + 2 * inset)
+                        measure(section["rows"], depth + 1)
+
+        measure(self.rows, 0)
+        if count > SEQ_MAX_ITEMS * 2:
+            raise EditError(f"A sequence holds at most {SEQ_MAX_ITEMS} rows")
+        gaps = lane_gaps(len(self.lanes), needs)
+        short = whole - (SEQ_PAD + sum(gaps) + reach)
+        if short > 0 and gaps:
+            gaps = [gap + math.ceil(short / len(gaps)) for gap in gaps]
+        elif short > 0:
+            reach += short
+        lefts = [SEQ_PAD + sum(gaps[:index]) for index in range(len(self.lanes))]
+        width = lefts[-1] + half + reach
+        centres = {lane: left + half for lane, left in zip(self.lanes, lefts)}
+
+        placed, boxes = [], []
+        row_y = SEQ_TOP + SEQ_HEADER + SEQ_ROW // 2
+
+        def walk(rows, depth):
+            nonlocal row_y
+            for row in rows:
+                if row["type"] == "message":
+                    end_y = row_y + 20 if row["from"] == row["to"] else row_y
+                    placed.append((row, row_y, end_y))
+                    row_y = end_y + SEQ_ROW
+                elif row["type"] == "fragment":
+                    box = {"row": row, "depth": depth, "top": row_y - SEQ_ROW // 2 + 6, "lines": []}
+                    boxes.append(box)  # Before the boxes inside it, which then draw on top
+                    row_y += SEQ_ROW
+                    for number, section in enumerate(row["sections"]):
+                        if number:
+                            box["lines"].append(row_y - SEQ_ROW // 2 + 6)
+                            row_y += SEQ_ROW
+                        walk(section["rows"], depth + 1)
+                    box["bottom"] = row_y - SEQ_ROW // 2 + 2
+                    row_y += SEQ_FRAGMENT_END
+                else:
+                    if row.get("over"):
+                        left, right = centres[row["over"][0]], centres[row["over"][-1]]
+                        wide = (right - left + 120 if right > left
+                                else min(SEQ_NOTE_WIDTH, max(100, math.ceil(longest_line(row["text"]) * 6.2) + 22)))
+                        x = (left + right - wide) // 2
+                        high = max(28, wrapped_lines(row["text"], wide - 16, 6.2) * 15 + 12)
+                    else:
+                        # Inside a fragment, stay within its borders.
+                        x = 8 + depth * SEQ_FRAGMENT_INSET + (4 if depth else 0)
+                        wide = width - 2 * x
+                        high = 28 if row["type"] == "divider" else max(
+                            28, wrapped_lines(row["text"], wide - 16, 6.6) * 16 + 6)
+                    placed.append((row, row_y, (x, row_y - 14, wide, high)))
+                    row_y += SEQ_ROW + high - 28
+
+        walk(self.rows, 0)
+        lifeline = row_y - SEQ_TOP + SEQ_ROW // 2
+        return {"width": width, "height": SEQ_TOP + lifeline + SEQ_PAD, "lifeline": lifeline, "lefts": lefts,
+                "centres": centres, "rows": placed, "boxes": boxes}
+
+    def box(self, cell_id, style, label, bounds):
+        """The vertex with this ID at these bounds. An existing one keeps its style and label."""
+        cell = self.page.cells.get(cell_id)
+        x, y, width, height = (f"{value:g}" for value in bounds)
+        if cell is None:
+            element = ET.Element("mxCell", id=new_id(self.page, cell_id), vertex="1", parent=self.frame.id,
+                                 style=style)
+            ET.SubElement(element, "mxGeometry", x=x, y=y, width=width, height=height, attrib={"as": "geometry"})
+            cell = self.page.append(element)
+            cell.set_label(label)
+        else:
+            geometry = cell.geometry()
+            for key, value in (("x", x), ("y", y), ("width", width), ("height", height)):
+                geometry.set(key, value)
+        self.used.add(cell_id)
+        return cell
+
+    def draw(self, plan=None):
+        """Write the layout into the cells: new rows get cells, the others move."""
+        plan = plan or self.layout()
+        page, frame = self.page, self.frame
+        width, height = plan["width"], plan["height"]
+        if frame.bounds()[2:] != (width, height):
+            page.grow(frame, width, height)  # Makes room on the page when the frame gets larger
+        for lane, left in zip(self.lanes, plan["lefts"]):
+            self.box(lane, "", "", (left, SEQ_TOP, SEQ_LIFELINE_WIDTH, plan["lifeline"]))
+
+        for box in plan["boxes"]:
+            row, top = box["row"], box["top"]
+            inset = 8 + box["depth"] * SEQ_FRAGMENT_INSET
+            wide = width - 2 * inset
+            first = row["sections"][0]
+            self.box(row["id"], FRAGMENT_STYLE, row["kind"], (inset, top, wide, box["bottom"] - top))
+            if first["label"]:
+                label = self.box(row["id"] + "-label", CONDITION_STYLE, first["label"],
+                                 (inset + 64, top, wide - 72, 20))
+                if row.get("relabel"):
+                    label.set_label(first["label"])
+            for section, line_y in zip(row["sections"][1:], box["lines"]):
+                self.box(section["id"], SECTION_STYLE, "", (inset, line_y - 4, wide, 8))
+                # The branches of a `par` need no name; the others of an `alt` are the else.
+                text = section["label"] or ("[else]" if row["kind"] == "alt" else "")
+                if text:
+                    self.box(section["id"] + "-label", CONDITION_STYLE, text, (inset + 4, line_y + 2, wide - 8, 20))
+
+        def fraction(row_y):
+            return str(round((row_y - SEQ_TOP) / plan["lifeline"], 4))
+
+        for row, row_y, extra in plan["rows"]:
+            if row["type"] != "message":
+                style = (DIVIDER_STYLE if row["type"] == "divider" else
+                         SEQ_NOTE_STYLE if row.get("over") else NOTE_STYLE)
+                self.box(row["id"], style, row["text"], extra)
+                continue
+            cell = page.cells.get(row["id"])
+            if cell is None:
+                style = MESSAGE_STYLE + ("dashed=1;endArrow=open;endFill=0;" if row["reply"]
+                                         else "endArrow=block;endFill=1;")
+                element = ET.Element("mxCell", id=new_id(page, row["id"]), edge="1", parent=frame.id,
+                                     source=row["from"], target=row["to"], style=style)
+                ET.SubElement(element, "mxGeometry", attrib={"as": "geometry", "relative": "1"})
+                cell = page.append(element)
+                cell.set_label(row["label"])
+            geometry = cell.cell.find("mxGeometry")
+            points = geometry.find("Array[@as='points']")
+            if points is not None:
+                geometry.remove(points)
+            values = {"exitX": "0.5", "exitY": fraction(row_y), "entryX": "0.5", "entryY": fraction(extra)}
+            if row["from"] == row["to"]:
+                # A message to the same participant loops out to the right, its label beside it.
+                values.update(align="left", spacingLeft="4", verticalAlign="middle")
+                points = ET.SubElement(geometry, "Array", attrib={"as": "points"})
+                for point_y in (row_y, extra):
+                    ET.SubElement(points, "mxPoint", x=str(plan["centres"][row["from"]] + 48), y=str(point_y))
+            elif cell.style_value("verticalAlign") == "middle":  # It was a loop before
+                cell.drop_style({"align", "spacingLeft"})
+                values["verticalAlign"] = "bottom"
+            cell.update_style(values)
+
+        # What belonged to rows that are gone: the label of a removed fragment, the line of a merged section.
+        for cell in [cell for cell in page.cells.values() if cell.cell.get("parent") == frame.id]:
+            name = self.name(cell.id) if cell.id.startswith(self.prefix) else ""
+            if cell.vertex and cell.id not in self.used and (SEQ_TEXT.fullmatch(name) or SEQ_PART.fullmatch(name)):
+                page.root.remove(page.cells.pop(cell.id).element)
+        return plan
+
+    def steps(self):
+        """The rows as lines of text, top to bottom, each with the ID to address it by."""
+        lines = []
+
+        def walk(rows, pad):
+            for row in rows:
+                if row["type"] == "message":
+                    text = f"{self.name(row['from'])} {'-->' if row['reply'] else '->'} {self.name(row['to'])}"
+                    label = " ".join(row["label"].split())
+                    lines.append(f"{pad}{text}{': ' + label if label else ''} [{row['id']}]")
+                elif row["type"] == "fragment":
+                    for number, section in enumerate(row["sections"]):
+                        opener = "else" if number else row["kind"]
+                        label = f" {section['label']}" if section["label"] not in ("", "[else]") else ""
+                        lines.append(f"{pad}{opener}{label} [{section['id'] or row['id']}]")
+                        walk(section["rows"], pad + "  ")
+                    lines.append(pad + "end")
+                else:
+                    text = " ".join(row["text"].split())
+                    if row["type"] == "divider":
+                        lines.append(f"{pad}== {text} == [{row['id']}]")
+                    else:
+                        over = " over " + ", ".join(self.name(lane) for lane in row["over"]) if row.get("over") else ""
+                        lines.append(f"{pad}note{over}: {text} [{row['id']}]")
+
+        walk(self.rows, "")
+        return lines
+
+
+def first_move(entries):
+    """The first step a request moves, to keep its place for what the request adds."""
+    for item in entries if isinstance(entries, list) else ():
+        if not isinstance(item, dict):
+            continue
+        if "move" in item:
+            return item["move"][0] if isinstance(item["move"], list) and item["move"] else item["move"]
+        sections = [item] + [section for section in item.get("else", ()) if isinstance(section, dict)]
+        for section in sections if isinstance(item.get("else", []), list) else [item]:
+            found = first_move(section.get("messages"))
+            if found is not None:
+                return found
+    return None
+
+
 def add_sequence(page, operation):
     """Lay out a UML sequence diagram inside one frame, so it moves and is removed as a unit."""
     fields(operation, ("id", "participants", "messages"), ("title", "placement"))
@@ -1512,180 +2141,88 @@ def add_sequence(page, operation):
     if not isinstance(items, list) or not 1 <= len(items) <= SEQ_MAX_ITEMS:
         raise EditError(f"messages must be an array of 1 to {SEQ_MAX_ITEMS} objects")
 
-    lanes = {}
-    for index, participant in enumerate(participants):
-        if not isinstance(participant, dict):
-            raise EditError("Each participant must be an object", participant=index)
-        fields(participant, ("id", "label"), ("kind",))
-        key = string(participant["id"], "participant id")
-        if not ID_PATTERN.fullmatch(key) or key in lanes or SEQ_RESERVED.fullmatch(key):
-            raise EditError(f"Invalid, reserved or duplicate participant ID {key!r}", participant=index)
-        lanes[key] = index
-
-    rows = []
-    span_width = 0
-    fragments = 0
-
-    def message(item, index):
-        nonlocal span_width
-        fields(item, ("from", "to"), ("label", "reply"))
-        ends = []
-        for end in ("from", "to"):
-            key = string(item[end], end)
-            if key not in lanes:
-                raise EditError(f"Unknown participant {key!r}", "unknown_cell", item=index,
-                                participants=list(lanes))
-            ends.append(key)
-        label = label_value(item.get("label", ""))
-        rows.append(("message", (*ends, label, flag(item, "reply"))))
-        span = max(1, abs(lanes[ends[0]] - lanes[ends[1]]))
-        span_width = max(span_width, (len(label) * 7 + 48) / span)
-
-    def guard(text):
-        """A condition reads as [condition], the UML way."""
-        text = label_value(text)
-        return text if not text or text.startswith("[") else f"[{text}]"
-
-    def fragment(item, index, depth):
-        nonlocal fragments, span_width
-        fields(item, ("fragment", "messages"), ("label", "else"))
-        kind = string(item["fragment"], "fragment")
-        if kind not in SEQ_FRAGMENTS:
-            raise EditError(f"fragment must be one of {sorted(SEQ_FRAGMENTS)}", item=index)
-        if depth >= SEQ_MAX_DEPTH:
-            raise EditError(f"Fragments nest at most {SEQ_MAX_DEPTH} deep", item=index)
-        sections = item.get("else", [])
-        if not isinstance(sections, list) or (sections and kind not in SEQ_ELSE_FRAGMENTS):
-            raise EditError(f"else is a list of sections, only for {sorted(SEQ_ELSE_FRAGMENTS)}", item=index)
-        fragments += 1
-        number = fragments
-        label = guard(item.get("label", ""))
-        span_width = max(span_width, (len(label) * 7 + 100 + 2 * depth * SEQ_FRAGMENT_INSET)
-                         / max(1, len(lanes) - 1))
-        rows.append(("fragment", (number, kind, label, depth)))
-        flatten(item["messages"], index, depth + 1)
-        for part, section in enumerate(sections, 1):
-            if not isinstance(section, dict):
-                raise EditError("Each else section must be an object", item=index)
-            fields(section, ("messages",), ("label",))
-            rows.append(("else", (number, part, guard(section.get("label", "")))))
-            flatten(section["messages"], index, depth + 1)
-        rows.append(("end", number))
-
-    def flatten(entries, top, depth):
-        if not isinstance(entries, list) or not entries:
-            raise EditError("messages must be a non-empty array", item=top)
-        for position_, item in enumerate(entries):
-            index = position_ if depth == 0 else top
-            if not isinstance(item, dict):
-                raise EditError("Each message must be an object", item=index)
-            if "fragment" in item:
-                fragment(item, index, depth)
-            elif "divider" in item or "note" in item:
-                kind = "divider" if "divider" in item else "note"
-                fields(item, (kind,))
-                rows.append((kind, (label_value(item[kind]), depth)))
-            else:
-                message(item, index)
-            if len(rows) > SEQ_MAX_ITEMS * 2:
-                raise EditError(f"A sequence holds at most {SEQ_MAX_ITEMS} rows", item=index)
-
-    flatten(items, 0, 0)
-
-    spacing = round(min(400, max(200, span_width)))
-    width = 2 * SEQ_PAD + (len(lanes) - 1) * spacing + SEQ_LIFELINE_WIDTH
-
-    # Lay out every row first: fragment boxes go in before the arrows so the arrows stay on top.
-    layout = []
-    boxes = {}
-    open_boxes = []
-    row_y = SEQ_TOP + SEQ_HEADER + SEQ_ROW // 2
-    for kind, value in rows:
-        if kind == "message":
-            end_y = row_y + 20 if value[0] == value[1] else row_y
-            layout.append((kind, value, row_y, end_y))
-            row_y = end_y + SEQ_ROW
-        elif kind == "fragment":
-            number, fragment_kind, label, depth = value
-            boxes[number] = {"kind": fragment_kind, "label": label, "depth": depth,
-                             "top": row_y - SEQ_ROW // 2 + 6, "sections": []}
-            open_boxes.append(number)
-            row_y += SEQ_ROW
-        elif kind == "else":
-            number, part, label = value
-            boxes[number]["sections"].append((part, label, row_y - SEQ_ROW // 2 + 6))
-            row_y += SEQ_ROW
-        elif kind == "end":
-            box = boxes[open_boxes.pop()]
-            box["bottom"] = row_y - SEQ_ROW // 2 + 2
-            row_y += SEQ_FRAGMENT_END
-        else:
-            layout.append((kind, value, row_y, row_y))
-            row_y += SEQ_ROW
-    lifeline_height = row_y - SEQ_TOP + SEQ_ROW // 2
-    height = SEQ_TOP + lifeline_height + SEQ_PAD
-    x, y = page.placement(operation.get("placement"), width, height)
-
     title = label_value(operation.get("title", ""))
-    frame = ET.Element("mxCell", id=frame_id, vertex="1", parent=page.layer(),
-                       style=FRAME_STYLE + f"width={max(120, len(title) * 8 + 40)};")
-    geometry = ET.SubElement(frame, "mxGeometry", width=str(width), height=str(height),
-                             attrib={"as": "geometry"})
+    element = ET.Element("mxCell", id=frame_id, vertex="1", parent=page.layer(),
+                         style=FRAME_STYLE + f"width={max(120, len(title) * 8 + 40)};")
+    geometry = ET.SubElement(element, "mxGeometry", x="0", y="0", width="0", height="0", attrib={"as": "geometry"})
+    frame = page.append(element)
+    frame.set_label(title)
+    sequence = Sequence(page, frame)
+    for index, participant in enumerate(participants):
+        if isinstance(participant, dict):
+            fields(participant, ("id", "label"), ("kind",))
+        sequence.add_lane(participant, index)
+    sequence.rows = sequence.parse(items)
+    plan = sequence.layout()
+    width, height = plan["width"], plan["height"]
+    x, y = page.placement(operation.get("placement"), width, height, moving=frame_id)
     position(geometry, x, y)
-    page.append(frame).set_label(title)
-
-    def child(cell_id, style, bx, by, bw, bh, label):
-        cell = ET.Element("mxCell", id=new_id(page, cell_id), vertex="1", parent=frame_id, style=style)
-        ET.SubElement(cell, "mxGeometry", x=str(bx), y=str(by), width=str(bw), height=str(bh),
-                      attrib={"as": "geometry"})
-        page.append(cell).set_label(label)
-
-    centers = {}
-    for participant in participants:
-        key = participant["id"]
-        left = SEQ_PAD + lanes[key] * spacing
-        centers[key] = left + SEQ_LIFELINE_WIDTH / 2
-        style = LIFELINE_STYLE + style_colors(string(participant.get("kind", "service"), "kind"))
-        child(f"{frame_id}.{key}", style, left, SEQ_TOP, SEQ_LIFELINE_WIDTH, lifeline_height,
-              label_value(participant["label"]))
-
-    def fraction(row_y):
-        return round((row_y - SEQ_TOP) / lifeline_height, 4)
-
-    for number, box in boxes.items():
-        inset = 8 + box["depth"] * SEQ_FRAGMENT_INSET
-        box_width = width - 2 * inset
-        box_id = f"{frame_id}.frag-{number}"
-        child(box_id, FRAGMENT_STYLE, inset, box["top"], box_width, box["bottom"] - box["top"], box["kind"])
-        if box["label"]:
-            child(f"{box_id}-label", CONDITION_STYLE, inset + 64, box["top"], box_width - 72, 20, box["label"])
-        for part, label, line_y in box["sections"]:
-            child(f"{box_id}-else-{part}", SECTION_STYLE, inset, line_y - 4, box_width, 8, "")
-            child(f"{box_id}-else-{part}-label", CONDITION_STYLE, inset + 4, line_y + 2, box_width - 8, 20,
-                  label or "[else]")
-
-    for row, (kind, value, row_y, end_y) in enumerate(layout, 1):
-        if kind != "message":
-            style = DIVIDER_STYLE if kind == "divider" else NOTE_STYLE
-            text, depth = value
-            # Inside a fragment, stay within its borders.
-            inset = 8 + depth * SEQ_FRAGMENT_INSET + (4 if depth else 0)
-            child(f"{frame_id}.{kind}-{row}", style, inset, row_y - 14, width - 2 * inset, 28, text)
-            continue
-        source, target, label, reply = value
-        style = MESSAGE_STYLE + ("dashed=1;endArrow=open;endFill=0;" if reply else "endArrow=block;endFill=1;")
-        style += f"exitX=0.5;exitY={fraction(row_y)};entryX=0.5;entryY={fraction(end_y)};"
-        if source == target:
-            style += "align=left;spacingLeft=4;verticalAlign=middle;"
-        edge = ET.Element("mxCell", id=new_id(page, f"{frame_id}.msg-{row}"), edge="1", parent=frame_id,
-                          source=f"{frame_id}.{source}", target=f"{frame_id}.{target}", style=style)
-        geometry = ET.SubElement(edge, "mxGeometry", attrib={"as": "geometry", "relative": "1"})
-        if source == target:
-            points = ET.SubElement(geometry, "Array", attrib={"as": "points"})
-            for point_y in (row_y, end_y):
-                ET.SubElement(points, "mxPoint", x=str(centers[source] + 48), y=str(point_y))
-        page.append(edge).set_label(label)
+    geometry.set("width", str(width))
+    geometry.set("height", str(height))
+    sequence.draw(plan)
     return {"id": frame_id, "x": x, "y": y, "width": width, "height": height}
+
+
+def edit_sequence(page, operation):
+    """Add participants and rows to a sequence diagram that is there. The frame is laid out again;
+    the rows that were there keep their cells, so what the user styled stays."""
+    fields(operation, ("id",), ("participants", "messages", "after", "before"))
+    frame = page.get(string(operation["id"], "id"))
+    if not is_sequence(page, frame):
+        raise EditError(f"{frame.id!r} is not a sequence diagram drawn by add_sequence")
+    if "participants" not in operation and "messages" not in operation:
+        raise EditError("Give participants, messages or both")
+    if "after" in operation and "before" in operation:
+        raise EditError("Give after or before, not both")
+    sequence = Sequence(page, frame)
+    added = []
+    participants = operation.get("participants", [])
+    if not isinstance(participants, list):
+        raise EditError("participants must be an array of objects")
+    for index, participant in enumerate(participants):
+        added.append(sequence.add_lane(participant, index))
+    if "messages" in operation:
+        rows, index, depth = sequence.rows, len(sequence.rows), 0
+        moved = first_move(operation["messages"])
+        if moved is not None and "after" not in operation and "before" not in operation:
+            if any(isinstance(item, dict) and "move" in item for item in operation["messages"]):
+                raise EditError("Give after or before to say where the steps move")
+            # Steps that move into a new fragment around them stay where the first one was.
+            rows, index, depth = sequence.slot(string(moved, "move"), False)
+        for key in ("after", "before"):
+            if key in operation:
+                rows, index, depth = sequence.slot(string(operation[key], key), key == "after")
+        items = operation["messages"]
+        if not isinstance(items, list) or not items:
+            raise EditError("messages must be a non-empty array")
+        known = set(page.cells)
+        place = {"type": "slot", "id": None}  # Holds the place while steps move out of the rows around it
+        rows.insert(index, place)
+        for number, item in enumerate(items):
+            try:
+                if isinstance(item, dict) and "else" in item and "fragment" not in item:
+                    rows, depth, section = sequence.branch(rows, place, depth, item)
+                    added.append(section)
+                    continue
+                new = sequence.parse([item], depth)
+            except EditError as error:
+                error.details["item"] = number
+                raise
+            index = rows.index(place)
+            rows[index:index] = new
+            added += [row["id"] for row in new if row["id"] not in known]
+
+        def reachable(found):
+            return found is rows or any(reachable(section["rows"]) for row in found
+                                        for section in row.get("sections", ()))
+
+        if not reachable(sequence.rows):
+            raise EditError("A fragment cannot move into itself")
+        rows.remove(place)
+    elif "after" in operation or "before" in operation:
+        raise EditError("after and before place messages; a participant carries its own")
+    plan = sequence.draw()
+    return {"id": frame.id, "added": added, "width": plan["width"], "height": plan["height"]}
 
 
 OPERATIONS = {
@@ -1693,6 +2230,7 @@ OPERATIONS = {
     "move_node": move_node, "remove": remove, "add_sequence": add_sequence,
     "add_group": add_group, "set_kind": set_kind, "set_color": set_color,
     "set_edge": set_edge, "layout": arrange_nodes, "add_table": add_table, "set_rows": set_rows,
+    "edit_sequence": edit_sequence,
 }
 
 
@@ -1873,6 +2411,18 @@ def summary(path, limit=60, geometry=False, page_id=None):
             entry["links"] = links if limit is None else links[:limit]
             if limit is not None and len(links) > limit:
                 entry["links"].append(f"... {len(links) - limit} more")
+        sequences = []
+        for cell in page.cells.values():
+            if is_sequence(page, cell):
+                sequence = Sequence(page, cell)
+                steps = sequence.steps()
+                if limit is not None and len(steps) > limit:
+                    steps = steps[:limit] + [f"... {len(steps) - limit} more"]
+                sequences.append({"id": cell.id,
+                                  "participants": [f"{page.cells[lane].label()} [{lane}]" for lane in sequence.lanes],
+                                  "steps": steps})
+        if sequences:
+            entry["sequences"] = sequences
         found = len(page_problems(page))
         if found:
             entry["problems"] = found  # `check` lists them.
