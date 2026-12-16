@@ -508,6 +508,33 @@ class LifecycleTests(RelayProcess, unittest.TestCase):
         self.assertEqual(json.loads(self.run_relay("running").stdout), {"relays": []})
 
 
+    def test_start_creates_the_file_runs_the_relay_apart_and_returns(self):
+        new = self.file.with_name("new.drawio")
+        result = self.run_relay("start", str(new), "--idle-timeout", "0.05")  # 3 seconds
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        started = json.loads(result.stdout)
+        self.addCleanup(self.run_relay, "stop", str(new))
+        self.assertEqual(set(started), {"created", "url", "pid"})
+        self.assertEqual(ET.parse(new).getroot().find("diagram").get("id"), "main")
+        number = int(started["url"].rsplit(":", 1)[1].strip("/"))
+        self.assertEqual(registry.status(number)["pid"], started["pid"])  # It runs on after the command
+        again = json.loads(self.run_relay("start", str(new)).stdout)
+        self.assertEqual(again, {"url": started["url"], "attached": True})
+        self.assertEqual(new.read_bytes(), relay.EMPTY_DIAGRAM.encode())
+        deadline = time.monotonic() + 10
+        while registry.live_url(new, number) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIsNone(registry.live_url(new, number))  # And stops by itself without a tab
+
+    def test_start_says_why_it_failed_and_leaves_no_file(self):
+        for target, options, error in ((self.file.with_name("missing") / "new.drawio", (), "cannot_create"),
+                                       (self.file.parent, (), "not_a_file"),
+                                       (self.file.with_name("new.drawio"), ("--port", "70000"), "failed")):
+            result = self.run_relay("start", str(target), *options)
+            self.assertEqual((result.returncode, json.loads(result.stdout)["error"]), (2, error), result.stdout)
+        self.assertIn("port", json.loads(result.stdout)["message"])
+        self.assertFalse(self.file.with_name("new.drawio").exists())
+
     def test_attaching_restarts_the_idle_timer(self):
         proc, url = self.start_idle("0.05")  # 3 seconds
         time.sleep(2)

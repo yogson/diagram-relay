@@ -13,16 +13,16 @@ Keep one editable .drawio file as the source for the conversation. Each change t
 | --- | --- |
 | `reference/xml.md` | Before you write or edit draw.io XML |
 | `reference/continue.md` | The user continues a diagram from earlier, has a downloaded draft, lost something, or wants a diagram built from other pages |
-| `reference/relay.md` | The tab shows an error, or the user asks to stop, list or keep relays |
+| `reference/relay.md` | The tab shows an error, the relay does not start or stay up, or the user asks to stop, list or keep relays |
 
 ## Start a session
 
-1. **Pick the file.** For an edit, use the file the user names or the one active in this conversation. For a new diagram, choose an unused descriptive name in the user's working directory and write this empty document to it: `<mxfile><diagram id="main" name="Page-1"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel></diagram></mxfile>`
-2. **Start the relay.** Run `RELAY "<absolute file path>"` as a long-running background process, without `--port`. The first line of its output is the viewer URL; read it as soon as it is there, without `sleep`. If the second line starts with `Attached`, a relay already serves this file and the command has exited: use that URL.
+1. **Pick the file.** For an edit, use the file the user names or the one active in this conversation. For a new diagram, choose an unused descriptive name in the user's working directory; the next step creates the file.
+2. **Start the relay.** Run `RELAY start "<absolute file path>"`. It prints `{"url": ...}` and returns at once; the relay runs on by itself, so do not run it in the background and do not wait for it. With `"attached": true` a relay already serves this file.
 3. **Open the editor once.** Open one tab with the URL if the host supports it, otherwise share the URL. Mention it once, not in every reply.
 4. **Get oriented in an existing file.** Run `RELAY inspect FILE --summary` once: every page with its nodes as `label [id]`, nested in their groups, and its connections as `from -> to: label`. Add `--geometry` when positions matter. Use `inspect --page ID` or `--match TEXT` for the part you edit.
 
-The relay stops by itself 30 minutes after the last tab closes. Before you share the URL again later, run the start command again: it attaches or restarts on the same port, and an open tab reconnects. When an edit result contains `"relay": "stopped"`, do the same. Edits work on the file without a relay.
+The relay stops by itself 30 minutes after the last tab closes; you do not stop it. Before you share the URL again later, run the start command again: it attaches or restarts on the same port, and an open tab reconnects. When an edit result contains `"relay": "stopped"`, do the same. Edits work on the file without a relay.
 
 ## Draw and edit
 

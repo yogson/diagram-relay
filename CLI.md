@@ -2,6 +2,14 @@
 
 The same `relay.py` command opens a live viewer, reads a page summary, and edits the original file. The plugin for Codex and Claude Code uses these commands for natural-language edits.
 
+## Start the relay
+
+```sh
+python3 relay.py start design.drawio
+```
+
+`start` runs the relay for the file as a process of its own and returns once it answers, with `{"url": "http://127.0.0.1:PORT/", "pid": PID}`. The relay stops by itself 30 minutes after the last tab closes, or after `--idle-timeout MINUTES`; `relay.py stop FILE` stops it earlier. A file that is not there yet is created as an empty diagram, and the answer carries `"created": true`. When a relay already serves the file, the answer is its URL with `"attached": true`. On failure the answer is `{"error", "message"}` with exit code 2: `cannot_create`, `not_a_file`, or `failed` with what the relay printed. The relay's output goes to `~/.diagram-relay/logs/`. `python3 relay.py design.drawio` runs the same relay in the foreground instead and prints the URL as its first line.
+
 ## Read the graph
 
 ```sh
