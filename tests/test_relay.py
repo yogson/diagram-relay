@@ -356,6 +356,86 @@ class PluginUpdateTests(RelayProcess, unittest.TestCase):
 
 
 
+class SnapshotTests(RelayProcess, unittest.TestCase):
+    PNG = b"\x89PNG\r\n\x1a\n" + b"picture"
+
+    def setUp(self):
+        isolated_home(self)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.file = (Path(directory.name) / "design.drawio").resolve()
+        self.file.write_bytes((ROOT / "examples/service.drawio").read_bytes())
+        self.out = Path(directory.name) / "page.png"
+
+    def tab(self, url, answer):
+        """An editor tab: reads the event stream and answers each request for a picture."""
+        import base64
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        stream = opener.open(url + "events", timeout=10)
+        self.addCleanup(stream.close)
+        self.requests = []
+
+        def serve():
+            try:
+                for line in stream:
+                    if line.startswith(b"event: snapshot"):
+                        request = json.loads(stream.readline()[len(b"data: "):])
+                        self.requests.append(request)
+                        body, kind = answer(request)
+                        if kind == "text/plain":
+                            body = b"data:image/png;base64," + base64.b64encode(body)
+                        post = urllib.request.Request(f"{url}snapshot/{request['id']}", data=body, method="POST",
+                                                      headers={"Content-Type": kind, "Origin": url.rstrip("/")})
+                        opener.open(post, timeout=10).close()
+            except (OSError, ValueError):
+                pass
+        threading.Thread(target=serve, daemon=True).start()
+        deadline = time.monotonic() + 5
+        while registry.status(int(url.rsplit(":", 1)[1].strip("/")))["viewers"] == 0:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+
+    def test_snapshot_saves_the_picture_an_open_tab_draws(self):
+        _, url = self.start()
+        self.tab(url, lambda request: (self.PNG, "text/plain"))
+        result = self.run_relay("snapshot", str(self.file), "--page", "service-architecture", "--out", str(self.out))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"path": str(self.out.resolve()), "page": "service-architecture",
+                                                     "bytes": len(self.PNG)})
+        self.assertEqual(self.out.read_bytes(), self.PNG)
+        self.assertEqual(self.requests[0]["page"], "service-architecture")
+        # Without --page the tab draws the page it shows, and the file goes to the temporary folder.
+        result = self.run_relay("snapshot", str(self.file))
+        saved = Path(json.loads(result.stdout)["path"])
+        self.addCleanup(saved.unlink, missing_ok=True)
+        self.assertEqual(saved.read_bytes(), self.PNG)
+        self.assertIsNone(self.requests[1]["page"])
+
+    def test_snapshot_reports_why_there_is_no_picture(self):
+        result = self.run_relay("snapshot", str(self.file))
+        self.assertEqual((result.returncode, json.loads(result.stdout)["error"]), (2, "not_running"))
+        _, url = self.start()
+        result = self.run_relay("snapshot", str(self.file))
+        self.assertEqual((result.returncode, json.loads(result.stdout)["error"]), (2, "no_viewer"))
+        self.tab(url, lambda request: (json.dumps({"error": "unknown_page"}).encode(), "application/json"))
+        result = self.run_relay("snapshot", str(self.file), "--page", "nope", "--out", str(self.out))
+        self.assertEqual((result.returncode, json.loads(result.stdout)["error"]), (2, "unknown_page"))
+        self.assertFalse(self.out.exists())
+
+    def test_only_the_relay_page_may_hand_in_a_picture(self):
+        _, url = self.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        for headers, body, status in [
+                ({"Content-Type": "text/plain", "Origin": "http://evil.example"}, b"data:image/png;base64,AAAA", 403),
+                ({"Content-Type": "text/plain", "Origin": url.rstrip("/")}, b"data:image/png;base64,AAAA", 400),
+                ({"Content-Type": "text/plain", "Origin": url.rstrip("/")}, b"<svg/>", 415)]:
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                opener.open(urllib.request.Request(url + "snapshot/1", data=body, method="POST", headers=headers),
+                            timeout=10)
+            self.assertEqual(caught.exception.code, status)
+
+
 class LifecycleTests(RelayProcess, unittest.TestCase):
     def setUp(self):
         isolated_home(self)

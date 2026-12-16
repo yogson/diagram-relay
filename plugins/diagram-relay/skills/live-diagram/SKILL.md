@@ -51,6 +51,31 @@ When the user asks for a diagram based on what other pages or files already hold
 2. Put the result on a new page of the active file with `add_page` or `replace --page`, so it opens in the same tab. Leave the source pages unchanged unless the user asks otherwise.
 3. Reflect every source item in the new diagram or deliberately leave it out. In the reply, list what you left out or could not place, and name the sources you used.
 
+## Check the layout
+
+You do not see the picture, so let the relay look. It estimates how draw.io routes each connection and reports what a reader would trip over:
+
+- `{"edge": "e1", "from": "a", "to": "c", "crosses": ["b"]}`: the arrow `e1` runs through node `b`.
+- `{"edge": "e1", ..., "label_covers": ["b"]}`: the label of `e1` lies on node `b`, usually because the gap between the two ends is narrower than the text.
+- `{"overlap": ["a", "b"]}`: two nodes overlap.
+
+`apply` and `replace` return these as `warnings`, `apply` only the ones the batch added, with the number of all problems on the pages it touched as `problems`. After you write a new file as XML, run `python3 "<absolute skill directory>/scripts/relay.py" check FILE` (add `--page PAGE_ID` for one page): the first write goes past the relay, so nothing has checked it yet. `inspect --summary` shows a `problems` count on each page that has any.
+
+Fix what is reported before you reply, in one more batch or page rewrite:
+
+- For `crosses`: move the node out of the way, or the arrow's ends so that it has a free path. On a new connection set `from_side` and `to_side`; in XML set `exitX`/`exitY` and `entryX`/`entryY`, or add bend points that go around.
+- For `label_covers`: widen the gap between the two nodes, or shorten the label.
+- Spend at most two fix batches on one request from the user. A move that clears one finding often causes another; when that happens twice, stop, keep the better state, and tell the user which arrows are still in the way. Do not undo the user's layout to make room for your additions.
+
+The routes are estimates, and the check does not see arrows that cross each other or two labels on the same spot. When the user sees a problem the check missed, or says a reported one looks fine, trust the user.
+
+### Look at the page
+
+`python3 "<absolute skill directory>/scripts/relay.py" snapshot FILE --page PAGE_ID` saves a PNG of the page as the editor draws it and prints its `path`. Read that image file to see the result. Without `--page` it shows the page the tab has open. The picture comes from the open editor tab and does not change what the tab shows.
+
+- Look after you compose a new page or rearrange one, and when the user says something looks wrong. A small edit with no warnings needs no picture.
+- `no_viewer` means no tab is open, and `not_running` that no relay runs. Go on without the picture and rely on `check`; do not ask the user to open a tab only for this.
+
 ## Choose XML or JSON
 
 - **Use XML for composition.** Write draw.io XML for a new diagram, a large new section, or a substantial rearrangement of blocks and connections.
@@ -67,9 +92,9 @@ Base the choice on whether the composition needs to change. The user can describ
 
 Plan the reading direction and positions before writing XML. Give different roles recognizable styles and keep repeated peers visually consistent. Leave space between columns or groups for connections and their labels. Choose where arrows leave and enter blocks with `exitX`/`exitY` and `entryX`/`entryY` in the edge style. These values are relative to the node bounds from 0 to 1. Spread outgoing branches along the source side and incoming arrows along the target side. Route around unrelated blocks and leave labels readable. If a route needs bends at specific coordinates, put an `<Array as="points">` with `<mxPoint x="..." y="..."/>` elements inside the edge's `mxGeometry`.
 
-For a new file, write a complete UTF-8 draw.io document with stable page and cell IDs before opening the viewer.
+For a new file, write a complete UTF-8 draw.io document with stable page and cell IDs before opening the viewer. Then run `check` on it and fix what it reports.
 
-For an existing file, capture its current revision with `inspect` before reading and editing the XML. Keep page and cell IDs for surviving elements and preserve unrelated pages, styles and geometry. If the affected page is compressed, decode its model before editing and save that page as XML inside the existing document. Check new edges reference the intended cells. Write the new XML to a temporary file and run `python3 "<absolute skill directory>/scripts/relay.py" replace design.drawio --revision REVISION < updated.drawio`. The command checks the revision and replaces the file atomically. If the file changed, read it again and reapply the requested change.
+For an existing file, capture its current revision with `inspect` before reading and editing the XML. Keep page and cell IDs for surviving elements and preserve unrelated pages, styles and geometry. If the affected page is compressed, decode its model before editing and save that page as XML inside the existing document. Check new edges reference the intended cells. Write the new XML to a temporary file and run `python3 "<absolute skill directory>/scripts/relay.py" replace design.drawio --revision REVISION < updated.drawio`. The command checks the revision and replaces the file atomically. Its response lists layout problems as `warnings`. If the file changed, read it again and reapply the requested change.
 
 To add or rebuild one page, pass only its `<mxGraphModel>` and add `--page PAGE_ID` (plus `--name "Page name"` for a new page or a rename). The other pages stay as they are. Pages appear in the same editor tab, and the editor switches to the page a change added or edited. Other pages stay one click away in the page bar at the bottom.
 
@@ -89,7 +114,7 @@ EOF
 - Inspect once if the labels or IDs are unclear or the file may have changed. Use `--match` for one branch, `--page` for a specific page, and `--geometry` or `--style` only when needed. The response includes the revision, active page ID, and other page IDs.
 - Send one JSON object with `page` and `operations` to apply via stdin, as a heredoc. `page` names the page that cell operations change. It can be a page that `add_page` creates earlier in the same batch, and it can be omitted when the batch only has page operations. A cell operation may carry its own `page` to work on another page in the same batch. Without `revision` the batch applies to the file as it is now; cells are named by ID, so a batch fails as a whole if one of them is gone. Add `"revision"` from inspect or the last apply when the change depends on the exact state you read. It is required for `remove` with `cascade` and for `remove_page`, so they cannot delete what someone added since; without it they fail with `revision_required`. Run independent changes together, for example every `move_node` of a rearrangement in one batch, so the viewer receives one file update. Keep stable IDs.
 - Use these operations for shapes, colours, groups and connection sides. Do not edit the XML for them.
-- When a response has `warnings`, the batch made those nodes overlap. Move one of them in the next batch.
+- When a response has `warnings`, the batch made nodes overlap, sent an arrow through a node or put a label on one. See "Check the layout" and fix it in the next batch.
 - On `conflict`, inspect again and update the operations against the latest state. Tell the user only that the file changed meanwhile, for example through an autosave; do not claim the user made edits unless you see them. On `busy`, retry when the current save is done. A validation error includes the zero-based operation index. The file stays unchanged when any operation fails.
 
 | Operation | Fields |

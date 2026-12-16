@@ -1,5 +1,7 @@
 """Show changes to one local draw.io document in a persistent browser tab."""
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -10,6 +12,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree as ET
 
 import registry
@@ -17,6 +20,7 @@ import registry
 ASSETS = Path(__file__).parent
 POLL_SECONDS = 0.075
 IDLE_MINUTES = 30
+SNAPSHOT_SECONDS = 20  # How long a tab may take to draw a picture; it first shows the latest file
 
 
 def heartbeat_seconds():
@@ -67,8 +71,10 @@ def validate_diagram(xml):
         raise ValueError("Expected draw.io XML")
 
 
-def events(path):
-    """Publish only changed versions. Recheck invalid files and recover on the next save."""
+def events(path, requests=None):
+    """Publish only changed versions. Recheck invalid files and recover on the next save.
+
+    `requests` returns what the relay wants from the tab meanwhile, such as a picture of a page."""
     previous = None
     # Lets an open tab notice that its port now serves another file.
     file_id = hashlib.sha256(os.fsencode(str(path))).hexdigest()[:16]
@@ -89,6 +95,9 @@ def events(path):
             if not invalid:
                 invalid = True
                 yield "invalid", {}
+        for request in requests() if requests else ():
+            last_sent = time.monotonic()
+            yield "snapshot", request
         if time.monotonic() - last_sent >= heartbeat:
             yield "ping", {}
             last_sent = time.monotonic()
@@ -107,6 +116,38 @@ class Server(ThreadingHTTPServer):
         self.idle_since = time.monotonic()
         self.stopped_idle = False
         self.stopping = threading.Event()
+        self.shots = {}
+        self.shot_number = 0
+
+    def ask_snapshot(self, page):
+        """Ask the open tabs for a picture of a page. Returns the request to wait on."""
+        with self.lock:
+            self.shot_number += 1
+            shot = {"id": self.shot_number, "page": page, "done": threading.Event(), "png": None, "error": None}
+            self.shots[shot["id"]] = shot
+        return shot
+
+    def pending_snapshots(self):
+        """A reader for one tab: each call returns the requests that tab has not seen yet."""
+        seen = 0
+
+        def unseen():
+            nonlocal seen
+            with self.lock:
+                found = [{"id": key, "page": shot["page"]} for key, shot in self.shots.items() if key > seen]
+            seen = max([seen, *(item["id"] for item in found)])
+            return found
+        return unseen
+
+    def answer_snapshot(self, number, png=None, error=None):
+        """The first tab to answer wins; later answers to the same request are dropped."""
+        with self.lock:
+            shot = self.shots.pop(number, None)
+        if shot is None:
+            return False
+        shot["png"], shot["error"] = png, error
+        shot["done"].set()
+        return True
 
     def viewer_joined(self):
         """Count a tab, unless the relay already decided to stop: that tab would lose it at once."""
@@ -143,13 +184,75 @@ class Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def reply(self, status, body, kind="application/json"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def post_snapshot(self, number):
+        """A tab hands in the picture it was asked for, or says why it has none."""
+        length = self.headers.get("Content-Length", "")
+        if re.fullmatch(r"[0-9]{1,8}", length) is None or not 0 < int(length) <= 2 * MAX_BYTES:
+            return self.send_error(413)
+        try:
+            self.connection.settimeout(10)
+            body = self.rfile.read(int(length))
+        except TimeoutError:
+            return self.send_error(408)
+        if len(body) != int(length):
+            return self.send_error(400)
+        prefix = b"data:image/png;base64,"
+        if self.headers.get_content_type() == "application/json":
+            try:
+                error = str(json.loads(body)["error"])[:200]
+            except (ValueError, KeyError, TypeError):
+                return self.send_error(400)
+            known = self.server.answer_snapshot(number, error=error)
+        elif body.startswith(prefix):
+            try:
+                png = base64.b64decode(body[len(prefix):], validate=True)
+            except (binascii.Error, ValueError):
+                return self.send_error(400)
+            if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                return self.send_error(400)
+            known = self.server.answer_snapshot(number, png=png)
+        else:
+            return self.send_error(415)
+        self.reply(200 if known else 410, {"accepted": known})
+
+    def get_snapshot(self, query):
+        """Wait for an open tab to draw the page. The command line asks; a web page cannot read the answer."""
+        page = parse_qs(query).get("page", [None])[0]
+        if self.server.viewers == 0:
+            return self.reply(409, {"error": "no_viewer", "message":
+                                    "No editor tab is open for this diagram. Open the viewer URL first"})
+        shot = self.server.ask_snapshot(page)
+        if not shot["done"].wait(SNAPSHOT_SECONDS):
+            self.server.answer_snapshot(shot["id"], error="timeout")
+        if shot["png"] is not None:
+            return self.reply(200, shot["png"], "image/png")
+        messages = {"unknown_page": f"The diagram in the editor has no page {page!r}",
+                    "timeout": "The editor tab did not answer in time. It may be loading, or in the background "
+                               "of a browser that paused it"}
+        error = shot["error"] or "failed"
+        self.reply(504 if error == "timeout" else 422,
+                   {"error": error, "message": messages.get(error, "The editor could not draw the page")})
+
     def do_POST(self):
         EditError, replace_diagram = self.server.edits
-        if self.path != "/save":
+        match = re.fullmatch(r"/snapshot/([0-9]{1,9})", self.path)
+        if self.path != "/save" and match is None:
             return self.send_error(404)
         if (self.headers.get("Host") != self.server.authority
                 or self.headers.get("Origin") != "http://" + self.server.authority):
             return self.send_error(403)
+        if match is not None:
+            return self.post_snapshot(int(match.group(1)))
         if self.headers.get_content_type() != "application/xml":
             return self.send_error(415)
         revision = self.headers.get("If-Match", "")
@@ -222,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             try:
                 self.wfile.write(b"retry: 1000\n\n")
-                for event, payload in events(self.server.diagram):
+                for event, payload in events(self.server.diagram, self.server.pending_snapshots()):
                     data = json.dumps(payload, ensure_ascii=False)
                     self.wfile.write(f"event: {event}\ndata: {data}\n\n".encode())
                     self.wfile.flush()
@@ -230,6 +333,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             finally:
                 self.server.viewer_left()
+        elif urlsplit(self.path).path == "/snapshot":
+            self.get_snapshot(urlsplit(self.path).query)
         else:
             self.send_error(404)
 
@@ -240,7 +345,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Use 'relay.py inspect --help', 'relay.py apply --help' or 'relay.py replace --help' for file edits. "
+        epilog="Use 'relay.py inspect --help', 'relay.py apply --help' or 'relay.py replace --help' for file edits, "
+               "'relay.py check FILE' for layout problems. "
                "'relay.py recent' lists recently used diagrams, 'relay.py running' the relays that run, "
                "'relay.py stop FILE' or 'relay.py stop --all' stops them.",
     )
@@ -411,6 +517,52 @@ def stop_file(path, number=None):
     return {"path": str(path), "stopped": True, "port": number, "pids": pids}, 0
 
 
+def snapshot(argv):
+    """Save a picture of a page as PNG, drawn by the editor tab that is open for the diagram."""
+    import tempfile
+    import urllib.error
+    import urllib.request
+    from urllib.parse import quote
+
+    parser = argparse.ArgumentParser(prog="relay.py snapshot", description=snapshot.__doc__)
+    parser.add_argument("diagram", type=Path)
+    parser.add_argument("--page", help="Page ID. Default: the page the tab shows")
+    parser.add_argument("--out", type=Path, help="Where to save the PNG. Default: a file in the temporary folder")
+    args = parser.parse_args(argv)
+    path = args.diagram.expanduser().resolve()
+    url = registry.live_url(path, registry.port(path), touch=True)
+
+    def fail(error, message):
+        print(json.dumps({"error": error, "message": message}, ensure_ascii=False))
+        return 2
+
+    if url is None:
+        return fail("not_running", "No relay serves this diagram. Start it and open its URL in a browser first")
+    query = "?page=" + quote(args.page, safe="") if args.page else ""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url + "snapshot" + query, timeout=SNAPSHOT_SECONDS + 10) as response:
+            png = response.read(2 * MAX_BYTES)
+    except urllib.error.HTTPError as error:
+        try:
+            data = json.loads(error.read(4096))
+            return fail(str(data["error"]), str(data["message"]))
+        except (ValueError, KeyError, TypeError):
+            return fail("failed", f"The relay answered {error.code}. A relay started before this version "
+                                  "cannot take pictures: stop it and start it again")
+    except OSError as error:
+        return fail("failed", f"The relay did not answer: {error}")
+    out = args.out.expanduser().resolve() if args.out else None
+    if out is None:
+        folder = Path(tempfile.gettempdir()) / "diagram-relay-snapshots"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{path.stem}.{args.page or 'current'}")
+        out = folder / f"{name}.png"
+    out.write_bytes(png)
+    print(json.dumps({"path": str(out), "page": args.page, "bytes": len(png)}, ensure_ascii=False))
+    return 0
+
+
 def stop(argv):
     """Stop the relay serving a file, such as one that is alive but fails to save, or every relay."""
     parser = argparse.ArgumentParser(prog="relay.py stop", description=stop.__doc__)
@@ -431,6 +583,8 @@ def stop(argv):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "stop":
         sys.exit(stop(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "snapshot":
+        sys.exit(snapshot(sys.argv[2:]))
     if sys.argv[1:] == ["running"]:
         print(json.dumps(running(), ensure_ascii=False, indent=1))
         sys.exit(0)
@@ -438,7 +592,7 @@ if __name__ == "__main__":
         print(json.dumps(registry.recent(registry.LIMIT if "--all" in sys.argv else 10),
                          ensure_ascii=False, indent=1))
         sys.exit(0)
-    if len(sys.argv) > 1 and sys.argv[1] in {"inspect", "apply", "replace", "history", "restore"}:
+    if len(sys.argv) > 1 and sys.argv[1] in {"inspect", "check", "apply", "replace", "history", "restore"}:
         from edits import main as edit_main
         sys.exit(edit_main(sys.argv[1:]))
     main()
