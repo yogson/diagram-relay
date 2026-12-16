@@ -426,8 +426,10 @@ class EditTests(unittest.TestCase):
         error = self.cli("apply", data={"page": before["page"], "operations": [
             {"op": "set_kind", "id": "workers", "kind": "service"}]}, code=2)
         self.assertEqual(error["error"], "has_dependents")
-        self.cli("apply", data={"page": before["page"], "operations": [
-            {"op": "remove", "id": "workers", "cascade": True}]})
+        error = self.cli("apply", data={"page": before["page"], "operations": [
+            {"op": "remove", "id": "workers", "cascade": True}]}, code=2)
+        self.assertEqual(error["error"], "revision_required")
+        self.batch(self.cli("inspect"), {"op": "remove", "id": "workers", "cascade": True})
         self.assertFalse({"workers", "a", "b", "c"} & set(self.nodes()))
 
     def test_a_node_becomes_a_group_and_keeps_its_links(self):
@@ -496,6 +498,102 @@ class EditTests(unittest.TestCase):
         ax, ay, aw, ah = after["api"]["bounds"]
         self.assertGreaterEqual(after["db"]["bounds"][0], ax + aw)
         self.assertGreaterEqual(after["queue"]["bounds"][1], ay + ah)
+
+
+    def blank(self):
+        self.file = self.file.with_name("blank.drawio")
+        self.file.write_text('<mxfile><diagram id="p" name="P"><mxGraphModel><root><mxCell id="0"/>'
+                             '<mxCell id="1" parent="0"/></root></mxGraphModel></diagram></mxfile>')
+
+    def apply_ops(self, *operations, code=0):
+        return self.cli("apply", data={"page": "p", "operations": operations}, code=code)
+
+    def test_sequence_frames_are_not_groups(self):
+        self.blank()
+        self.apply_ops({"op": "add_sequence", "id": "s", "placement": {"x": 0, "y": 0},
+                        "participants": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+                        "messages": [{"from": "a", "to": "b", "label": "hi"}, {"divider": "Then"}]})
+        before = self.nodes()
+        error = self.apply_ops({"op": "move_node", "id": "s.b", "placement": {"x": 300, "y": 48}}, code=2)
+        self.assertIn("drawing layer or in a group", error["message"])
+        error = self.apply_ops({"op": "add_node", "id": "n", "label": "N", "parent": "s"}, code=2)
+        self.assertIn("not a group", error["message"])
+        self.apply_ops({"op": "add_node", "id": "n", "label": "N", "placement": {"x": 600, "y": 0}})
+        after = self.nodes()
+        for key in ("s", "s.a", "s.b", "s.divider-2"):
+            self.assertEqual(after[key]["bounds"], before[key]["bounds"])
+
+    def test_growth_only_pushes_nodes_in_its_way(self):
+        self.blank()
+        self.apply_ops({"op": "add_node", "id": "a", "label": "A", "placement": {"x": 0, "y": 0}},
+                       {"op": "add_node", "id": "right", "label": "R", "placement": {"x": 200, "y": 0}},
+                       {"op": "add_node", "id": "next", "label": "N", "placement": {"x": 400, "y": 0}},
+                       {"op": "add_node", "id": "below", "label": "B", "placement": {"x": 0, "y": 100}},
+                       {"op": "add_node", "id": "far", "label": "F", "placement": {"x": 2000, "y": 3000}},
+                       {"op": "add_node", "id": "low", "label": "L", "placement": {"x": 600, "y": 400}})
+        before = self.nodes()
+        self.assertNotIn("warnings", self.apply_ops({"op": "set_kind", "id": "a", "kind": "group"}))
+        after = self.nodes()
+        dw, dh = 240 - 160, 160 - 62
+        self.assertEqual(after["right"]["bounds"][0], before["right"]["bounds"][0] + dw)
+        self.assertEqual(after["next"]["bounds"][0], before["next"]["bounds"][0] + dw)
+        self.assertEqual(after["below"]["bounds"][1], before["below"]["bounds"][1] + dh)
+        self.assertEqual(after["far"]["bounds"], before["far"]["bounds"])
+        self.assertEqual(after["low"]["bounds"], before["low"]["bounds"])
+
+    def test_native_draw_io_groups_do_not_adopt_new_nodes(self):
+        self.file = self.file.with_name("native.drawio")
+        self.file.write_text(
+            '<mxfile><diagram id="p" name="P"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+            '<mxCell id="g" value="" style="group" vertex="1" parent="1">'
+            '<mxGeometry x="100" y="100" width="160" height="62" as="geometry"/></mxCell>'
+            '<mxCell id="n" value="N" style="rounded=1;" vertex="1" parent="g">'
+            '<mxGeometry width="160" height="62" as="geometry"/></mxCell>'
+            '</root></mxGraphModel></diagram></mxfile>')
+        error = self.apply_ops({"op": "add_node", "id": "m", "label": "M", "placement": {"below": "n"}}, code=2)
+        self.assertIn("same group or on a drawing layer", error["message"])
+        self.assertNotIn("m", self.nodes())
+
+    def test_set_kind_keeps_text_formatting(self):
+        self.blank()
+        self.apply_ops({"op": "add_node", "id": "q", "label": "Q", "placement": {"x": 0, "y": 0}})
+        tree = ET.parse(self.file)
+        node = tree.getroot().find(".//mxCell[@id='q']")
+        node.set("style", node.get("style") + "fontStyle=1;align=left;")
+        tree.write(self.file)
+        self.apply_ops({"op": "set_kind", "id": "q", "kind": "database"})
+        style = self.nodes()["q"]["style"]
+        self.assertIn("fontStyle=1;", style)
+        self.assertIn("align=left;", style)
+        self.apply_ops({"op": "set_kind", "id": "q", "kind": "group"})
+        self.apply_ops({"op": "set_kind", "id": "q", "kind": "service"})
+        style = self.nodes()["q"]["style"]
+        self.assertNotIn("container=1", style)
+        self.assertNotIn("align=left", style)
+        self.assertEqual(style.count("fillColor="), 1)
+
+    def test_group_is_drawn_below_edges_between_its_nodes(self):
+        self.file = self.file.with_name("edges-first.drawio")
+        self.file.write_text(
+            '<mxfile><diagram id="p" name="P"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+            '<mxCell id="e" edge="1" parent="1" source="a" target="b"><mxGeometry relative="1" as="geometry"/>'
+            '</mxCell><mxCell id="a" value="A" vertex="1" parent="1">'
+            '<mxGeometry x="0" y="0" width="160" height="62" as="geometry"/></mxCell>'
+            '<mxCell id="b" value="B" vertex="1" parent="1">'
+            '<mxGeometry x="0" y="200" width="160" height="62" as="geometry"/></mxCell>'
+            '</root></mxGraphModel></diagram></mxfile>')
+        self.apply_ops({"op": "add_group", "id": "g", "label": "G", "children": ["a", "b"]})
+        order = [cell.get("id") for cell in ET.parse(self.file).getroot().iter("mxCell")]
+        self.assertLess(order.index("g"), order.index("e"))
+
+    def test_destructive_batches_need_a_revision(self):
+        before = self.cli("inspect")
+        for operation in ({"op": "remove", "id": "dispatch2", "cascade": True},
+                          {"op": "remove_page", "id": before["page"]}):
+            error = self.cli("apply", data={"page": before["page"], "operations": [operation]}, code=2)
+            self.assertEqual(error["error"], "revision_required")
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.cli("apply", data={"page": before["page"], "operations": [{"op": "remove", "id": "dispatch2"}]})
 
 
 if __name__ == "__main__":

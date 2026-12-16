@@ -34,10 +34,14 @@ STYLES = {
     "group": ("rounded=1;arcSize=4;dashed=1;fillColor=#F8FAFC;strokeColor=#64748B;container=1;collapsible=0;"
               "recursiveResize=0;verticalAlign=top;align=left;spacingLeft=12;spacingTop=4;fontStyle=1;", 240, 160),
 }
-# Style keys a node kind owns. set_kind replaces these and keeps the rest.
-KIND_KEYS = {key.split("=")[0] for style, _, _ in STYLES.values() for key in style.split(";") if key} | {
+# Shape and colour keys that a node kind owns. set_kind replaces these and keeps the rest,
+# including text formatting, unless the node stops being a group.
+SHAPE_KEYS = {key.split("=")[0] for name, (style, _, _) in STYLES.items() if name != "group"
+              for key in style.split(";") if key} | {
     "ellipse", "rhombus", "triangle", "hexagon", "cloud", "text", "perimeter", "size", "backgroundOutline",
     "arcSize", "shape", "rounded", "dashed"}
+GROUP_KEYS = {key.split("=")[0] for key in STYLES["group"][0].split(";") if key}
+NOT_GROUPS = {"umlFrame", "umlLifeline"}  # Containers laid out by add_sequence.
 GROUP_PAD = 20
 GROUP_HEADER = 40
 COLORS = {
@@ -221,7 +225,8 @@ class Cell:
 
     @property
     def group(self):
-        return self.vertex and self.style_value("container") == "1"
+        return (self.vertex and self.style_value("container") == "1"
+                and self.style_value("shape") not in NOT_GROUPS)
 
     def geometry(self):
         geometry = self.cell.find("mxGeometry")
@@ -396,13 +401,24 @@ class Page:
         cell.geometry().set("width", str(width))
         cell.geometry().set("height", str(height))
         container = cell.cell.get("parent")
-        if dw or dh:
-            for other in self.children(container, cell.id):
-                ox, oy, _, _ = other.bounds()
-                nx = ox + dw if ox >= x + old_width else ox
-                ny = oy + dh if oy >= y + old_height else oy
-                if (nx, ny) != (ox, oy):
-                    position(other.geometry(), nx, ny)
+        siblings = {other.id: other.bounds() for other in self.children(container, cell.id)}
+
+        def band(start, size, cross, cross_size, ahead):
+            """IDs ahead of the old edge whose span on the cross axis meets the node or a node already pushed."""
+            spans, pushed = [(cross, cross + cross_size)], set()
+            while True:
+                found = {key for key, box in siblings.items() if key not in pushed and ahead(box)
+                         and any(box[start] < high and low < box[start] + box[size] for low, high in spans)}
+                if not found:
+                    return pushed
+                pushed |= found
+                spans += [(siblings[key][start], siblings[key][start] + siblings[key][size]) for key in found]
+
+        right = band(1, 3, y, height, lambda box: box[0] >= x + old_width) if dw else set()
+        down = band(0, 2, x, width, lambda box: box[1] >= y + old_height) if dh else set()
+        for key in right | down:
+            ox, oy, _, _ = siblings[key]
+            position(self.cells[key].geometry(), ox + (dw if key in right else 0), oy + (dh if key in down else 0))
         self.fit(container)
 
     def fit(self, group_id):
@@ -543,8 +559,9 @@ def add_node(page, operation):
         if not container.group:
             raise EditError(f"{container.id!r} is not a group", id=container.id)
         container = container.id
-    elif anchor is not None and not page.is_layer(anchor.cell.get("parent")):
-        container = anchor.cell.get("parent")  # A node placed next to a nested node joins its group.
+    elif (anchor is not None and anchor.cell.get("parent") in page.cells
+          and page.cells[anchor.cell.get("parent")].group):
+        container = anchor.cell.get("parent")  # A node placed next to a grouped node joins its group.
     else:
         container = page.layer()
     x, y = page.placement(operation.get("placement"), width, height, container=container)
@@ -588,7 +605,11 @@ def add_group(page, operation):
     group = Cell(cell, cell)
     page.index(group)
     # draw.io reads a container before its children, so insert it ahead of the first one.
-    first = min(list(page.root).index(child.element) for child in children)
+    members = {child.id for child in children}
+    touching = [cell for cell in page.cells.values() if cell.edge
+                and (cell.cell.get("source") in members or cell.cell.get("target") in members)]
+    order = list(page.root)
+    first = min(order.index(cell.element) for cell in children + touching)
     page.root.insert(first, cell)
     group.set_label(label_value(operation["label"]))
     if "color" in operation:
@@ -610,7 +631,10 @@ def set_kind(page, operation):
         raise EditError(f"Group {cell.id!r} still contains nodes", "has_dependents",
                         ids=sorted(child.id for child in page.children(cell.id)))
     style, width, height = STYLES[kind]
-    kept = [part for part in cell.style() if part.partition("=")[0] not in KIND_KEYS]
+    owned = SHAPE_KEYS | {part.partition("=")[0] for part in style.split(";") if part}
+    if cell.group:
+        owned |= GROUP_KEYS
+    kept = [part for part in cell.style() if part.partition("=")[0] not in owned]
     changed = cell.set_style([part for part in style.split(";") if part] + kept)
     bounds = cell.bounds()
     defaults = {(float(w), float(h)) for _, w, h in STYLES.values()}
@@ -997,6 +1021,13 @@ def apply(path, request):
     operations = request["operations"]
     if not isinstance(operations, list):
         raise EditError("operations must be an array")
+    if revision is None:
+        # Removing whole branches or pages must not take along what someone added since inspect.
+        for index, operation in enumerate(operations):
+            if isinstance(operation, dict) and (operation.get("op") == "remove_page" or (
+                    operation.get("op") == "remove" and operation.get("cascade") is True)):
+                raise EditError("Pass revision for remove with cascade and for remove_page",
+                                "revision_required", operation=index)
     with file_lock(path):
         snapshot = current_snapshot(path)
         if revision is None:
