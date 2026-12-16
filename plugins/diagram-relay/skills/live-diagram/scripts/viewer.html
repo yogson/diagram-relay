@@ -50,6 +50,11 @@
   retry.textContent = local("Retry", "Повторить")
   const origin = "https://embed.diagrams.net"
   let connected = false
+  // Set from the first snapshot; a different value means this port now serves another file.
+  let fileId = null
+  let moved = false
+  // After every (re)connect, hold autosave until a snapshot proves the port still serves our file.
+  let confirmed = false
   let invalid = false
   let ready = false
   let failed = false
@@ -76,7 +81,9 @@
     download.hidden = !draft || (!saveError && connected)
     fit.disabled = !shown || !ready
     frame.inert = !!pending
-    if (saveError === "conflict") text = local(
+    if (moved) text = local("This address now shows another diagram · open its own link",
+      "По этому адресу теперь другая диаграмма · откройте её ссылку")
+    else if (saveError === "conflict") text = local(
       "File changed on disk · draft not saved", "Файл изменился на диске · черновик не сохранён")
     else if (saveError) text = local("Autosave failed · draft not saved", "Ошибка автосохранения · черновик не сохранён")
     else if (!connected) text = draft ? local("Offline · draft not saved", "Нет связи · черновик не сохранён")
@@ -209,7 +216,7 @@
 
   function scheduleSave(delay = 120) {
     clearTimeout(saveTimer)
-    if (connected && draft && !saving && !saveError) saveTimer = setTimeout(saveDraft, delay)
+    if (connected && confirmed && draft && !saving && !saveError) saveTimer = setTimeout(saveDraft, delay)
     status()
   }
 
@@ -318,11 +325,25 @@
   })
 
   const stream = new EventSource("/events")
-  stream.onopen = () => { connected = true; scheduleSave() }
-  stream.onerror = () => { connected = false; status() }
+  stream.onopen = () => { connected = true; confirmed = false; status() }
+  stream.onerror = () => { connected = false; confirmed = false; status() }
   stream.addEventListener("invalid", () => { invalid = true; status() })
   stream.addEventListener("diagram", event => {
     const snapshot = JSON.parse(event.data)
+    if (fileId && snapshot.file && snapshot.file !== fileId) {
+      // Never show or autosave into a file other than the one this tab opened.
+      moved = true
+      connected = false
+      clearTimeout(saveTimer)
+      stream.close()
+      status()
+      return
+    }
+    fileId = fileId || snapshot.file
+    if (!confirmed) {
+      confirmed = true
+      scheduleSave()
+    }
     const ownIndex = ownRevisions.indexOf(snapshot.version)
     if (ownIndex !== -1) {
       ownRevisions = ownRevisions.slice(ownIndex + 1)

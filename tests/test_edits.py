@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -23,6 +24,11 @@ def before_edges(snapshot):
 
 class EditTests(unittest.TestCase):
     def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = mock.patch.dict(os.environ, {"DIAGRAM_RELAY_HOME": home.name})
+        env.start()
+        self.addCleanup(env.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.file = Path(directory.name) / "design.drawio"
@@ -595,6 +601,57 @@ class EditTests(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), self.original)
         self.cli("apply", data={"page": before["page"], "operations": [{"op": "remove", "id": "dispatch2"}]})
 
+
+    def test_summary_outlines_every_page_with_groups(self):
+        self.cli("apply", data={"page": "service-architecture", "operations": [
+            {"op": "add_group", "id": "pool", "label": "Workers", "children": ["w1", "w2"]},
+            {"op": "add_page", "id": "flows", "name": "Flows"},
+        ]})
+        result = self.cli("inspect", "--summary")
+        self.assertEqual(result["path"], str(self.file.resolve()))
+        self.assertEqual([page["name"] for page in result["pages"]], ["Архитектура сервиса", "Flows"])
+        first = result["pages"][0]
+        self.assertGreater(first["edges"], 0)
+        groups = [entry for entry in first["nodes"] if isinstance(entry, dict)]
+        self.assertEqual(list(groups[0]), ["Workers [pool]"])
+        self.assertEqual([entry.rsplit(" ", 1)[1] for entry in groups[0]["Workers [pool]"]], ["[w1]", "[w2]"])
+        self.assertTrue(any(entry.endswith("[client]") for entry in first["nodes"] if isinstance(entry, str)))
+        self.assertEqual(result["pages"][1]["nodes"], [])
+
+    def test_layers_under_a_custom_root_id(self):
+        self.file.write_text(
+            '<mxfile><diagram id="p" name="P"><mxGraphModel><root>'
+            '<mxCell id="c-0"/><mxCell id="c-1" parent="c-0"/>'
+            '<mxCell id="box" value="Box" style="container=1;" vertex="1" parent="c-1">'
+            '<mxGeometry x="0" y="0" width="200" height="200" as="geometry"/></mxCell>'
+            '<mxCell id="inner" value="Inner" vertex="1" parent="box">'
+            '<mxGeometry x="20" y="40" width="80" height="40" as="geometry"/></mxCell>'
+            '</root></mxGraphModel></diagram></mxfile>', encoding="utf-8")
+        nodes = {node["id"]: node for node in self.cli("inspect")["nodes"]}
+        self.assertNotIn("group", nodes["box"])
+        self.assertEqual(nodes["inner"]["group"], "box")
+        summary = self.cli("inspect", "--summary")["pages"][0]["nodes"]
+        self.assertEqual(summary, [{"Box [box]": ["Inner [inner]"]}])
+
+    def test_summary_does_not_count_edge_labels_as_missing_nodes(self):
+        self.file.write_text(
+            '<mxfile><diagram id="p" name="P"><mxGraphModel><root>'
+            '<mxCell id="0"/><mxCell id="1" parent="0"/>'
+            '<mxCell id="a" value="A" vertex="1" parent="1"><mxGeometry width="80" height="40" as="geometry"/></mxCell>'
+            '<mxCell id="b" value="B" vertex="1" parent="1"><mxGeometry x="200" width="80" height="40" as="geometry"/></mxCell>'
+            '<mxCell id="e" edge="1" parent="1" source="a" target="b"><mxGeometry relative="1" as="geometry"/></mxCell>'
+            '<mxCell id="e-label" value="calls" style="edgeLabel;" vertex="1" connectable="0" parent="e">'
+            '<mxGeometry x="-0.1" relative="1" as="geometry"/></mxCell>'
+            '</root></mxGraphModel></diagram></mxfile>', encoding="utf-8")
+        page = self.cli("inspect", "--summary")["pages"][0]
+        self.assertEqual(page["nodes"], ["A [a]", "B [b]"])
+        self.assertEqual(page["edges"], 1)
+
+    def test_summary_reports_nodes_beyond_the_limit(self):
+        result = edits.summary(self.file.resolve(), limit=3)
+        nodes = result["pages"][0]["nodes"]
+        self.assertEqual(len(nodes), 4)
+        self.assertRegex(nodes[-1], r"^\.\.\. [0-9]+ more nodes$")
 
 if __name__ == "__main__":
     unittest.main()

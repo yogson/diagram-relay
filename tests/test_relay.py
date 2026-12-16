@@ -1,5 +1,9 @@
 import json
+import os
+import signal
 from pathlib import Path
+import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,11 +13,22 @@ from xml.etree import ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins/diagram-relay"
 sys.path.insert(0, str(PLUGIN / "skills/live-diagram/scripts"))
+import registry
 import relay
+
+
+def isolated_home(test):
+    """Keep the list of recent diagrams out of the user's home directory."""
+    home = tempfile.TemporaryDirectory()
+    test.addCleanup(home.cleanup)
+    env = patch.dict(os.environ, {"DIAGRAM_RELAY_HOME": home.name})
+    env.start()
+    test.addCleanup(env.stop)
 
 
 class DiagramTests(unittest.TestCase):
     def setUp(self):
+        isolated_home(self)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.file = Path(directory.name) / "design.drawio"
@@ -90,6 +105,139 @@ class DiagramTests(unittest.TestCase):
         self.assertEqual(json.loads((PLUGIN / "plugin.json").read_text())["name"], entry["name"])
         self.assertTrue((relay.ASSETS.parent / "SKILL.md").is_file())
         self.assertTrue((relay.ASSETS / "viewer.html").is_file())
+
+
+
+class ResumeTests(unittest.TestCase):
+    def setUp(self):
+        isolated_home(self)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.file = (Path(directory.name) / "design.drawio").resolve()
+        self.file.write_bytes((ROOT / "examples/service.drawio").read_bytes())
+
+    def run_relay(self, *args, **kwargs):
+        return subprocess.run([sys.executable, str(ROOT / "relay.py"), *args], text=True,
+                              capture_output=True, timeout=20, **kwargs)
+
+    def start(self):
+        proc = subprocess.Popen([sys.executable, str(ROOT / "relay.py"), str(self.file)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.terminate)
+        url = proc.stdout.readline().strip()
+        self.assertTrue(url.startswith("http://127.0.0.1:"), proc.stderr.read() if not url else url)
+        return proc, url
+
+    def stop(self, proc):
+        proc.terminate()
+        proc.wait(10)
+
+    def test_second_start_attaches_and_restart_reuses_the_port(self):
+        first, url = self.start()
+        self.assertEqual(registry.live_url(self.file, int(url.rsplit(":", 1)[1].strip("/"))), url)
+        attached = self.run_relay(str(self.file))
+        self.assertEqual(attached.returncode, 0, attached.stderr)
+        self.assertEqual(attached.stdout.splitlines()[0], url)
+        self.assertIn("Attached", attached.stdout)
+        self.stop(first)
+        _, again = self.start()
+        self.assertEqual(again, url)
+
+    def test_explicit_port_zero_still_selects_a_new_port(self):
+        first, url = self.start()
+        self.stop(first)
+        proc = subprocess.Popen([sys.executable, str(ROOT / "relay.py"), str(self.file), "--port", "0"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.terminate)
+        self.assertTrue(proc.stdout.readline().startswith("http://127.0.0.1:"))
+
+    def test_recent_lists_existing_diagrams_with_their_relay(self):
+        proc, url = self.start()
+        gone = self.file.with_name("gone.drawio")
+        registry.remember(gone, port=1)
+        listed = json.loads(self.run_relay("recent").stdout)["diagrams"]
+        self.assertEqual([item["path"] for item in listed], [str(self.file)])
+        self.assertEqual(listed[0]["relay"], url)
+        self.assertEqual(listed[0]["pages"], ["Архитектура сервиса"])
+        self.stop(proc)
+        listed = json.loads(self.run_relay("recent").stdout)["diagrams"]
+        self.assertIsNone(listed[0]["relay"])
+
+    def test_edits_report_a_stopped_relay(self):
+        def edit():
+            request = {"page": "service-architecture", "operations": [{"op": "set_label", "id": "lb", "label": "Load balancer"}]}
+            proc = self.run_relay("apply", str(self.file), input=json.dumps(request))
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            return json.loads(proc.stdout)
+
+        self.assertNotIn("relay", edit())
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            free = probe.getsockname()[1]
+        registry.remember(self.file, port=free)
+        self.assertEqual(edit()["relay"], "stopped")
+        proc, _ = self.start()
+        self.assertNotIn("relay", edit())
+        self.stop(proc)
+
+    def test_status_names_the_served_file_only(self):
+        other = self.file.with_name("other.drawio")
+        other.write_bytes(self.file.read_bytes())
+        proc, url = self.start()
+        number = int(url.rsplit(":", 1)[1].strip("/"))
+        self.assertEqual(registry.live_url(self.file, number), url)
+        self.assertIsNone(registry.live_url(other, number))
+        self.stop(proc)
+
+
+    def test_explicit_port_zero_starts_a_second_relay_beside_a_running_one(self):
+        _, url = self.start()
+        proc = subprocess.Popen([sys.executable, str(ROOT / "relay.py"), str(self.file), "--port", "0"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.terminate)
+        fresh = proc.stdout.readline().strip()
+        self.assertTrue(fresh.startswith("http://127.0.0.1:"))
+        self.assertNotEqual(fresh, url)
+        self.assertNotIn("Attached", proc.stdout.readline())
+
+    def test_a_relay_stopped_on_purpose_is_not_reported(self):
+        def edit():
+            request = {"page": "service-architecture",
+                       "operations": [{"op": "set_label", "id": "lb", "label": "LB"}]}
+            proc = self.run_relay("apply", str(self.file), input=json.dumps(request))
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            return json.loads(proc.stdout)
+
+        proc, _ = self.start()
+        proc.send_signal(signal.SIGINT)
+        proc.wait(10)
+        self.assertTrue(registry.entry(self.file)["closed"])
+        self.assertNotIn("relay", edit())
+        # A relay that dies without Ctrl+C, for example with its session, is still reported.
+        proc, _ = self.start()
+        self.assertFalse(registry.entry(self.file)["closed"])
+        self.stop(proc)
+        self.assertEqual(edit()["relay"], "stopped")
+
+    def test_malformed_recent_list_never_breaks_edits_or_listing(self):
+        home = registry.home()
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "recent.json").write_text(json.dumps({"diagrams": {
+            "/elsewhere/a.drawio": {"seen": "x"}, str(self.file): {"seen": None, "port": "p"},
+            "/elsewhere/b.drawio": [1]}}), encoding="utf-8")
+        request = {"page": "service-architecture", "operations": [{"op": "set_label", "id": "lb", "label": "LB"}]}
+        proc = self.run_relay("apply", str(self.file), input=json.dumps(request))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("revision", json.loads(proc.stdout))
+        listed = self.run_relay("recent")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual([item["path"] for item in json.loads(listed.stdout)["diagrams"]], [str(self.file)])
+
+    def test_remembered_port_is_bound_exclusively_on_windows(self):
+        self.assertEqual(relay.Server.allow_reuse_address, os.name != "nt")
 
 
 if __name__ == "__main__":

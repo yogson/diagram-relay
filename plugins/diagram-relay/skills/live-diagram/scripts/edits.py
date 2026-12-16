@@ -18,6 +18,7 @@ from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 import zlib
 
+import registry
 from relay import MAX_BYTES, read_snapshot, validate_diagram
 
 ROOT_PAGE = "main"
@@ -333,6 +334,37 @@ class Page:
             edge_data.append(data)
         return {"nodes": node_data, "edges": edge_data}
 
+    def outline(self, limit):
+        """Nodes as a nested list of "label [id]" entries, containers holding their children."""
+        children = {}
+        for cell in self.cells.values():
+            if cell.vertex:
+                children.setdefault(cell.cell.get("parent"), []).append(cell)
+        shown = 0
+
+        def entries(parent_id):
+            nonlocal shown
+            result = []
+            for cell in children.get(parent_id, []):
+                if shown >= limit:
+                    break
+                shown += 1
+                text = f"{cell.label() or '(no label)'} [{cell.id}]"
+                nested = entries(cell.id)
+                result.append({text: nested} if nested else text)
+            return result
+
+        layers = [cell_id for cell_id in children if self.is_layer(cell_id)]
+        result = [entry for layer in layers for entry in entries(layer)]
+        # Count what the walk can reach: edge labels are vertices too, but they live inside edges.
+        def reachable(parent_id):
+            return sum(1 + reachable(cell.id) for cell in children.get(parent_id, []))
+
+        total = sum(reachable(layer) for layer in layers)
+        if total > shown:
+            result.append(f"... {total - shown} more nodes")
+        return result
+
     def anchor(self, placement):
         """The node a relative placement names, or None for x/y and default placement."""
         if not isinstance(placement, dict) or set(placement) == {"x", "y"} or len(placement) != 1:
@@ -442,8 +474,12 @@ class Page:
             self.grow(group, width, height)
 
     def is_layer(self, cell_id):
+        # A layer sits directly under the root cell; draw.io usually names them 1 and 0, but not always.
         parent = self.cells.get(cell_id)
-        return parent is not None and parent.cell.get("parent") == "0" and not parent.vertex and not parent.edge
+        if parent is None or parent.vertex or parent.edge:
+            return False
+        root = self.cells.get(parent.cell.get("parent"))
+        return root is not None and root.cell.get("parent") is None
 
     def apply(self, operation):
         if not isinstance(operation, dict):
@@ -1010,6 +1046,21 @@ def inspect(path, page_id=None, match=None, geometry=False, style=False):
     }
 
 
+def summary(path, limit=60):
+    """Every page at a glance, to pick up a diagram in a new session."""
+    snapshot = read_snapshot(path)
+    document = Document(snapshot["xml"])
+    pages = []
+    for key, item in document.pages.items():
+        page = document.model(key)
+        pages.append({
+            "id": key, "name": item.get("name", key),
+            "edges": sum(1 for cell in page.cells.values() if cell.edge),
+            "nodes": page.outline(limit),
+        })
+    return {"path": str(path), "revision": snapshot["version"], "pages": pages}
+
+
 def apply(path, request):
     if (not isinstance(request, dict) or "operations" not in request
             or not set(request) <= {"revision", "page", "operations"}):
@@ -1115,6 +1166,8 @@ def main(argv=None):
     read.add_argument("--match", help="Filter by label or ID, including incident edges")
     read.add_argument("--geometry", action="store_true", help="Include bounds and parent IDs")
     read.add_argument("--style", action="store_true", help="Include draw.io styles")
+    read.add_argument("--summary", action="store_true",
+                      help="Outline every page: nodes nested in their groups, with edge counts")
     write = commands.add_parser("apply", help="Apply a JSON batch read from stdin")
     write.add_argument("diagram", type=Path)
     replace = commands.add_parser("replace", help="Replace the file with draw.io XML read from stdin")
@@ -1125,7 +1178,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         path = args.diagram.expanduser().resolve(strict=True)
-        if args.command == "inspect":
+        if args.command == "inspect" and args.summary:
+            result = summary(path)
+        elif args.command == "inspect":
             result = inspect(path, args.page, args.match, args.geometry, args.style)
         elif args.command == "apply":
             result = apply(path, json.load(sys.stdin))
@@ -1141,6 +1196,13 @@ def main(argv=None):
         details = getattr(error, "details", {})
         print(json.dumps({"error": code, "message": str(error), **details}, ensure_ascii=False))
         return 2
+    if args.command != "inspect":
+        registry.remember(path)
+        # Tell the agent when the tab it opened no longer receives changes.
+        number = registry.port(path)
+        if (number is not None and not registry.entry(path).get("closed")
+                and registry.live_url(path, number) is None):
+            result["relay"] = "stopped"
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
     return 0
 
