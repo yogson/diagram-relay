@@ -93,8 +93,7 @@ class Server(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
-        from edits import EditError, replace_diagram
-
+        EditError, replace_diagram = self.server.edits
         if self.path != "/save":
             return self.send_error(404)
         if (self.headers.get("Host") != self.server.authority
@@ -139,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Origin", origin) != origin:
             return self.send_error(403)
         if self.path == "/":
-            data = (ASSETS / "viewer.html").read_bytes()
+            data = self.server.viewer
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Security-Policy",
@@ -151,7 +150,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         elif self.path == "/status":
-            body = json.dumps({"path": str(self.server.diagram)}, ensure_ascii=False).encode()
+            body = json.dumps({"path": str(self.server.diagram), "pid": os.getpid()}, ensure_ascii=False).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
@@ -183,7 +182,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog="Use 'relay.py inspect --help', 'relay.py apply --help' or 'relay.py replace --help' for file edits. "
-               "'relay.py recent' lists recently used diagrams.",
+               "'relay.py recent' lists recently used diagrams; 'relay.py stop FILE' stops the relay serving a file.",
     )
     parser.add_argument("diagram", type=Path, help="Local UTF-8 draw.io XML file")
     parser.add_argument("--port", type=int,
@@ -219,6 +218,10 @@ def main():
     if server is None:
         parser.error(f"{error}. Try --port 0 to use an available port.")
     with server:
+        # Load everything the server serves now: a plugin update may delete this folder while it runs.
+        from edits import EditError, replace_diagram
+        server.edits = EditError, replace_diagram
+        server.viewer = (ASSETS / "viewer.html").read_bytes()
         server.diagram = path
         server.authority = f"127.0.0.1:{server.server_port}"
         url = f"http://{server.authority}/"
@@ -234,7 +237,61 @@ def main():
             registry.remember(path, closed=True)
 
 
+def listening_relays(number):
+    """PIDs of relay.py processes listening on a port, for relays too old to report their PID."""
+    import shutil
+    import subprocess
+
+    if os.name == "nt" or not shutil.which("lsof"):
+        return None
+    found = subprocess.run(["lsof", "-nP", f"-iTCP:{number}", "-sTCP:LISTEN", "-t"],
+                           capture_output=True, text=True, timeout=5).stdout.split()
+    pids = []
+    for pid in found:
+        command = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True,
+                                 timeout=5).stdout
+        if "relay.py" in command and pid.isdigit():
+            pids.append(int(pid))
+    return pids
+
+
+def stop(argv):
+    """Stop the relay serving a file, such as one that is alive but fails to save."""
+    import signal
+
+    parser = argparse.ArgumentParser(prog="relay.py stop", description=stop.__doc__)
+    parser.add_argument("diagram", type=Path)
+    path = parser.parse_args(argv).diagram.expanduser().resolve()
+    number = registry.port(path)
+    data = registry.status(number)
+    if not data or data.get("path") != str(path):
+        print(json.dumps({"stopped": False, "status": "not_running"}))
+        return 0
+    pids = [data["pid"]] if isinstance(data.get("pid"), int) else listening_relays(number)
+    if not pids:
+        print(json.dumps({"stopped": False, "status": "manual", "port": number, "message":
+                          f"Stop the relay on port {number} by hand, for example with Ctrl+C in its terminal"}))
+        return 2
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 5
+    while registry.live_url(path, number) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if registry.live_url(path, number):
+        print(json.dumps({"stopped": False, "status": "still_running", "port": number, "pids": pids}))
+        return 2
+    # Stopped on purpose, so edits do not ask to bring it back.
+    registry.remember(path, closed=True)
+    print(json.dumps({"stopped": True, "port": number, "pids": pids}))
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "stop":
+        sys.exit(stop(sys.argv[2:]))
     if sys.argv[1:] in (["recent"], ["recent", "--all"]):
         print(json.dumps(registry.recent(registry.LIMIT if "--all" in sys.argv else 10),
                          ensure_ascii=False, indent=1))
