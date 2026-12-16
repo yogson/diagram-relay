@@ -24,13 +24,13 @@ Lists up to 10 recently used diagrams that still exist, newest first, with their
 
 ## Running relays
 
-A relay stops by itself once no editor tab has been open for 30 minutes, counting from start when no tab ever connects. Set `--idle-timeout MINUTES` when starting it to change that, or `0` to keep it until Ctrl+C. An idle stop prints `Stopped: no tab was open …`; run the same command to bring it back on the same port.
+A relay stops by itself once no editor tab has been open for 30 minutes, counting from start when no tab ever connects. Set `--idle-timeout MINUTES` when starting it to change that, or `0` to keep it until Ctrl+C. An idle stop prints `Stopped: no tab was open …`; run the same command to bring it back on the same port. Running the start command against a live relay also restarts its idle timer, so the URL it prints stays valid for a tab to open.
 
 ```sh
 python3 relay.py running
 ```
 
-Lists relays that answer for their file, with `path`, `url`, `pid` and `viewers`, the number of open tabs.
+Lists relays that answer for their file, with `path`, `url`, `pid` and `viewers`, the number of open tabs. It checks each file's remembered port and, on macOS and Linux, every port a `relay.py` process listens on (found with `lsof`), so a second relay for the same file started with `--port 0` shows up too. Without `lsof` only remembered ports are checked. Relays that use another `DIAGRAM_RELAY_HOME` are left out.
 
 ## Stop a relay
 
@@ -39,7 +39,7 @@ python3 relay.py stop design.drawio
 python3 relay.py stop --all
 ```
 
-Stops the relay that serves this file, for example one that is alive but fails to save. It checks that the relay on the file's remembered port serves this very file and stops that process. Relays from before 0.8.1 do not report their process ID; the command then looks for a `relay.py` process listening on the port with `lsof`, and otherwise asks you to stop it by hand. The response is JSON with `stopped`, and `status` (`not_running`, `manual` or `still_running`) when nothing was stopped.
+Stops the relay that serves this file, for example one that is alive but fails to save. It checks that the relay on the file's remembered port serves this very file and stops that process. Relays from before 0.8.1 do not report their process ID; the command then looks for a `relay.py` process listening on the port with `lsof`, and otherwise asks you to stop it by hand. `--all` stops every relay that `running` lists. The response is JSON with `stopped`, and `status` (`not_running`, `manual` or `still_running`) when nothing was stopped.
 
 ## Apply one batch
 

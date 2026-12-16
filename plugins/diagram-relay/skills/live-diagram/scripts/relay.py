@@ -109,8 +109,18 @@ class Server(ThreadingHTTPServer):
         self.stopping = threading.Event()
 
     def viewer_joined(self):
+        """Count a tab, unless the relay already decided to stop: that tab would lose it at once."""
         with self.lock:
+            if self.stopped_idle:
+                return False
             self.viewers += 1
+            return True
+
+    def touch(self):
+        """Someone is about to share this relay's URL: give a tab the full idle time to open it."""
+        with self.lock:
+            if self.viewers == 0:
+                self.idle_since = time.monotonic()
 
     def viewer_left(self):
         with self.lock:
@@ -123,9 +133,11 @@ class Server(ThreadingHTTPServer):
         timeout = minutes * 60
         while not self.stopping.wait(max(0.2, min(5.0, timeout / 5))):
             with self.lock:
+                # Decide under the lock, so a tab cannot join between the check and the stop.
                 idle = self.viewers == 0 and time.monotonic() - self.idle_since >= timeout
+                if idle:
+                    self.stopped_idle = True
             if idle:
-                self.stopped_idle = True
                 self.shutdown()
                 return
 
@@ -188,9 +200,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
-        elif self.path == "/status":
+        elif self.path in ("/status", "/status?touch=1"):
+            if self.path.endswith("touch=1"):
+                self.server.touch()
             body = json.dumps({"path": str(self.server.diagram), "pid": os.getpid(),
-                               "viewers": self.server.viewers}, ensure_ascii=False).encode()
+                               "viewers": self.server.viewers, "home": str(registry.home())},
+                              ensure_ascii=False).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
@@ -198,12 +213,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif self.path == "/events":
+            if not self.server.viewer_joined():
+                return self.send_error(503)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            self.server.viewer_joined()
             try:
                 self.wfile.write(b"retry: 1000\n\n")
                 for event, payload in events(self.server.diagram):
@@ -245,7 +261,8 @@ def main():
         parser.error("Choose an idle timeout of 0 minutes or more")
     previous = registry.port(path)
     # An explicit --port 0 asks for a fresh relay, so only a remembered or named port can attach.
-    running = registry.live_url(path, previous if args.port is None else args.port)
+    # Touch it: the URL is about to be shared, so an idle relay must not stop before a tab opens it.
+    running = registry.live_url(path, previous if args.port is None else args.port, touch=True)
     if running:
         # Another session's relay already serves this file: share its tab instead of a second one.
         registry.remember(path)
@@ -274,16 +291,17 @@ def main():
         server.authority = f"127.0.0.1:{server.server_port}"
         url = f"http://{server.authority}/"
         registry.remember(path, port=server.server_port, closed=False)
-        print(url, flush=True)
-        if args.idle_timeout:
-            print(f"Watching {path}. Stops {args.idle_timeout:g} minutes after the last tab closes, "
-                  "or press Ctrl+C.", flush=True)
-            threading.Thread(target=server.watch_idle, args=(args.idle_timeout,), daemon=True).start()
-        else:
-            print(f"Watching {path}. Press Ctrl+C to stop.", flush=True)
-        if args.open:
-            webbrowser.open(url)
+        # Ctrl+C counts as on purpose from the moment the URL is out, not only once serving starts.
         try:
+            print(url, flush=True)
+            if args.idle_timeout:
+                print(f"Watching {path}. Stops {args.idle_timeout:g} minutes after the last tab closes, "
+                      "or press Ctrl+C.", flush=True)
+                threading.Thread(target=server.watch_idle, args=(args.idle_timeout,), daemon=True).start()
+            else:
+                print(f"Watching {path}. Press Ctrl+C to stop.", flush=True)
+            if args.open:
+                webbrowser.open(url)
             server.serve_forever()
         except KeyboardInterrupt:
             # Stopped on purpose: edits should not ask the agent to bring it back.
@@ -314,22 +332,61 @@ def listening_relays(number):
     return pids
 
 
+def listening_ports():
+    """Ports that relay.py processes listen on, found with lsof; None where lsof is missing."""
+    import shutil
+    import subprocess
+
+    if os.name == "nt" or not shutil.which("lsof"):
+        return None
+    try:
+        listing = subprocess.run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"],
+                                 capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    ports, pid, python = set(), None, False
+    for line in listing.splitlines():
+        if line.startswith("p"):
+            pid, python = line[1:], False
+        elif line.startswith("c"):
+            python = "python" in line.lower()
+        elif line.startswith("n") and python and pid:
+            match = re.search(r":(\d+)$", line)
+            if match:
+                ports.add((int(match.group(1)), pid))
+    found = set()
+    for number, pid in ports:
+        command = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True,
+                                 timeout=5).stdout
+        if "relay.py" in command:
+            found.add(number)
+    return found
+
+
 def running():
-    """Relays that answer on their remembered port for their own file."""
+    """Relays for this registry: on remembered ports, plus any other relay.py that lsof finds."""
+    candidates = {registry.port(key) for key in registry.load()}
+    candidates |= listening_ports() or set()
+    own = str(registry.home())
+    default = str(Path.home() / ".diagram-relay")
     relays = []
-    for key in registry.load():
-        number = registry.port(key)
+    for number in sorted(item for item in candidates if item):
         data = registry.status(number)
-        if data and data.get("path") == key:
-            relays.append({"path": key, "url": f"http://127.0.0.1:{number}/", "pid": data.get("pid"),
-                           "viewers": data.get("viewers")})
+        if not data or not isinstance(data.get("path"), str):
+            continue
+        # Relays from before 0.9.0 do not report their home; they used the default one.
+        if data.get("home", default) != own:
+            continue
+        relays.append({"path": data["path"], "url": f"http://127.0.0.1:{number}/", "pid": data.get("pid"),
+                       "viewers": data.get("viewers")})
     return {"relays": relays}
 
 
-def stop_file(path):
+def stop_file(path, number=None):
     import signal
 
-    number = registry.port(path)
+    remembered = registry.port(path)
+    number = number or remembered
     data = registry.status(number)
     if not data or data.get("path") != str(path):
         return {"path": str(path), "stopped": False, "status": "not_running"}, 0
@@ -347,8 +404,10 @@ def stop_file(path):
         time.sleep(0.1)
     if registry.live_url(path, number):
         return {"path": str(path), "stopped": False, "status": "still_running", "port": number, "pids": pids}, 2
-    # Stopped on purpose, so edits do not ask to bring it back.
-    registry.remember(path, closed=True)
+    # Stopped on purpose, so edits do not ask to bring it back. A stray relay on another port
+    # says nothing about the remembered one.
+    if number == remembered:
+        registry.remember(path, closed=True)
     return {"path": str(path), "stopped": True, "port": number, "pids": pids}, 0
 
 
@@ -360,7 +419,8 @@ def stop(argv):
     target.add_argument("--all", action="store_true", help="Stop every running relay")
     args = parser.parse_args(argv)
     if args.all:
-        results = [stop_file(Path(item["path"])) for item in running()["relays"]]
+        results = [stop_file(Path(item["path"]), int(item["url"].rsplit(":", 1)[1].strip("/")))
+                   for item in running()["relays"]]
         print(json.dumps({"relays": [result for result, _ in results]}, ensure_ascii=False))
         return max((code for _, code in results), default=0)
     result, code = stop_file(args.diagram.expanduser().resolve())
