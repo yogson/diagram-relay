@@ -417,7 +417,7 @@ class EditTests(unittest.TestCase):
         self.assertEqual(nodes["workers"]["bounds"][:2], [1200.0, 400.0])
         ax, ay, aw, ah = nodes["a"]["bounds"]
         bx, by, bw, bh = nodes["b"]["bounds"]
-        self.assertGreaterEqual(ax, bx + bw + edits.GAP)
+        self.assertGreaterEqual(ax, bx + bw + edits.GROUP_GAP)
         self.assertGreaterEqual(nodes["workers"]["bounds"][2], ax + aw + edits.GROUP_PAD)
 
         error = self.cli("apply", data={"page": before["page"], "operations": [
@@ -490,6 +490,9 @@ class EditTests(unittest.TestCase):
         after = self.nodes()
         self.assertEqual(after["api"]["bounds"][:2], before["api"]["bounds"][:2])
         self.assertEqual(after["far"]["bounds"], before["far"]["bounds"])
+        w1, w2, w3 = (after[key]["bounds"] for key in ("w1", "w2", "w3"))
+        self.assertEqual(w2[1], w1[1] + w1[3] + edits.GROUP_GAP)
+        self.assertEqual(w3[0], w1[0] + w1[2] + edits.GROUP_GAP)
         ax, ay, aw, ah = after["api"]["bounds"]
         self.assertGreaterEqual(after["db"]["bounds"][0], ax + aw)
         self.assertGreaterEqual(after["queue"]["bounds"][1], ay + ah)

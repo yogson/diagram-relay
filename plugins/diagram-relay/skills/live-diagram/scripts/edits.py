@@ -21,7 +21,8 @@ import zlib
 from relay import MAX_BYTES, read_snapshot, validate_diagram
 
 ROOT_PAGE = "main"
-GAP = 64  # Default distance from the anchor node and between stacked nodes.
+GAP = 64  # Default distance from the anchor node on a drawing layer.
+GROUP_GAP = 32  # Default distance between nodes inside a group.
 CLEARANCE = 32  # Minimum distance a placed node keeps from other nodes.
 ID_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\Z")
 STYLES = {
@@ -353,7 +354,7 @@ class Page:
             if nested:
                 if not obstacles:
                     return GROUP_PAD, GROUP_HEADER
-                return min(x for x, y, w, h in obstacles), max(y + h for x, y, w, h in obstacles) + GAP
+                return min(x for x, y, w, h in obstacles), max(y + h for x, y, w, h in obstacles) + GROUP_GAP
             rightmost = max((x + w for x, y, w, h in obstacles), default=0)
             return rightmost + GAP, min((y for x, y, w, h in obstacles), default=GAP)
         if not isinstance(placement, dict):
@@ -370,7 +371,7 @@ class Page:
         parent = anchor.cell.get("parent")
         if bounds is None or (parent != container if nested else not self.is_layer(parent)):
             raise EditError("Relative placement requires an anchor in the same group or on a drawing layer")
-        return nearest_slot(direction, bounds, (width, height), obstacles)
+        return nearest_slot(direction, bounds, (width, height), obstacles, GROUP_GAP if nested else GAP)
 
     def overlaps(self):
         """Pairs of sibling nodes whose boxes intersect. Text and lifelines overlap by design."""
@@ -438,7 +439,7 @@ class Page:
         return handler(self, operation)
 
 
-def nearest_slot(direction, anchor, size, obstacles):
+def nearest_slot(direction, anchor, size, obstacles, gap=GAP):
     ax, ay, aw, ah = anchor
     width, height = size
     vertical = direction in {"above", "below"}
@@ -446,12 +447,12 @@ def nearest_slot(direction, anchor, size, obstacles):
     if vertical:
         cross = ax + (aw - width) / 2
         cross_size, main_size = width, height
-        main = ay + ah + GAP if positive else ay - height - GAP
+        main = ay + ah + gap if positive else ay - height - gap
         rectangles = obstacles
     else:
         cross = ay + (ah - height) / 2
         cross_size, main_size = height, width
-        main = ax + aw + GAP if positive else ax - width - GAP
+        main = ax + aw + gap if positive else ax - width - gap
         rectangles = [(y, x, h, w) for x, y, w, h in obstacles]
 
     # The obstacles define candidate lanes. At each lane, move outward only as
