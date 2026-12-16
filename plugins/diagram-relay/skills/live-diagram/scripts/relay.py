@@ -163,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
             data = self.rfile.read(int(length))
             if len(data) != int(length):
                 return self.send_error(400)
-            result = replace_diagram(self.server.diagram, data, revision[1:-1])
+            result = replace_diagram(self.server.diagram, data, revision[1:-1], autosave=True)
         except EditError as error:
             status = {"conflict": 412, "busy": 409}.get(error.code, 400)
             self.send_error(status)
@@ -438,7 +438,7 @@ if __name__ == "__main__":
         print(json.dumps(registry.recent(registry.LIMIT if "--all" in sys.argv else 10),
                          ensure_ascii=False, indent=1))
         sys.exit(0)
-    if len(sys.argv) > 1 and sys.argv[1] in {"inspect", "apply", "replace"}:
+    if len(sys.argv) > 1 and sys.argv[1] in {"inspect", "apply", "replace", "history", "restore"}:
         from edits import main as edit_main
         sys.exit(edit_main(sys.argv[1:]))
     main()

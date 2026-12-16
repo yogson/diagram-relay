@@ -286,6 +286,23 @@ class PluginUpdateTests(RelayProcess, unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), changed)
 
 
+    def test_editor_saves_in_a_burst_keep_one_earlier_version(self):
+        _, url = self.start()
+        authority = url[len("http://"):].rstrip("/")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        original = self.file.read_bytes()
+        current = original
+        for label in (b"Worker B", b"Worker C", b"Worker D"):
+            changed = original.replace("Воркер 2".encode(), label)
+            request = urllib.request.Request(url + "save", data=changed, method="POST", headers={
+                "Host": authority, "Origin": "http://" + authority, "Content-Type": "application/xml",
+                "If-Match": '"%s"' % hashlib.sha256(current).hexdigest()})
+            with opener.open(request, timeout=10) as response:
+                self.assertEqual(response.status, 200)
+            current = changed
+        kept = registry.versions(self.file)
+        self.assertEqual([revision for revision, _, _ in kept], [hashlib.sha256(original).hexdigest()])
+
     def test_status_reports_the_relay_process(self):
         proc, url = self.start()
         data = registry.status(int(url.rsplit(":", 1)[1].strip("/")))

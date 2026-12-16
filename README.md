@@ -63,7 +63,8 @@ For small edits, the plugin can read a compact graph summary and send a batch of
 
 1. While the tab is connected, Python checks file metadata every 75 ms and reads the file on change. It checks XML structure and waits for recovery if an editor temporarily removes or truncates the file.
 2. The browser receives a complete snapshot over a local Server-Sent Events stream. The first snapshot loads the diagram. Later snapshots use the [draw.io merge action](https://www.drawio.com/docs/reference/embed-mode/). Stable page and cell IDs help preserve the view. If several revisions arrive during a merge, only the newest pending revision is sent next. When a revision adds or changes a page other than the open one, the editor switches to that page and fits it, unless you have unsaved edits. Autosaves that change only the view, such as switching pages or scrolling, do not rewrite the file.
-3. The header measures elapsed time from the file modification timestamp to draw.io's acknowledgement. It excludes speech recognition and model generation. It is an estimate, since clock precision, focus and browser scheduling vary.
+3. Before each write, the version it replaces is kept in `~/.diagram-relay/history/`, the last 50 per file. `python3 relay.py history FILE` lists them and `relay.py restore` brings back a whole version or one page, for example after an accidental delete in the editor.
+4. The header measures elapsed time from the file modification timestamp to draw.io's acknowledgement. It excludes speech recognition and model generation. It is an estimate, since clock precision, focus and browser scheduling vary.
 
 ## Data flow and limits
 

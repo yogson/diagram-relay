@@ -76,7 +76,7 @@ Without `revision` the batch applies to the file as it is now, and fails as a wh
 | `rename_page` | `id`, `name` | |
 | `remove_page` | `id` | |
 
-`page` in the request names the page for cell operations. It may be a page created by `add_page` earlier in the batch. A batch with only page operations can omit it.
+`page` in the request names the page for cell operations. It may be a page created by `add_page` earlier in the batch. A batch with only page operations can omit it. A cell operation may also carry its own `page`, which wins over the request's.
 
 `add_sequence` lays out a UML sequence diagram inside a frame. Each participant has `id`, `label` and an optional node `kind`. Each message is `{"from", "to", "label", "reply"}`, `{"divider": "text"}`, `{"note": "text"}` or a fragment `{"fragment", "label", "messages", "else"}`. A fragment (`alt`, `opt`, `loop`, `par`, `break`, `critical`) draws a UML combined fragment box with the guard `[label]` around its messages. `else` is a list of `{"label", "messages"}` sections for `alt` and `par`, separated by dashed lines. Fragments nest up to 3 deep. Arrows are attached to the lifelines, so they follow when a lifeline moves in the editor. Remove the frame with `"cascade": true` to remove the whole sequence.
 
@@ -89,6 +89,17 @@ Labels are plain text. When one replaces an HTML label, its markup is reset. A r
 CLI writes and browser autosave share a per-file lock. A `conflict` means the file changed since the requested revision. Inspect again before retrying. Other applications can write without taking the lock. Read and rename work on grouped and wrapped nodes. Relative placement and moving work on drawing layers and inside groups.
 
 Compressed pages are supported. Editing one writes that page as XML and preserves the other page contents. The existing viewer keeps watching the same file.
+
+## Restore an earlier version
+
+Every write keeps the version it replaces, the last 50 per file, in `~/.diagram-relay/history/`. That covers `apply`, `replace` and `restore`; editor autosaves keep at most one version per 30 seconds, the state before each burst of drawing, so editing does not push out the version before an accident.
+
+```sh
+python3 relay.py history examples/service.drawio
+python3 relay.py restore examples/service.drawio --from "$version" --revision "$current" --page flow
+```
+
+`history` lists kept versions, newest first, with their pages and node counts, and the `current` revision; add `--all` for all of them. `restore` writes a kept version back against the current revision, like `replace`. `--from` takes a revision or at least its first 8 characters. With `--page` only that page is restored and the other pages stay as they are.
 
 ## Replace the diagram XML
 

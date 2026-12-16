@@ -72,6 +72,12 @@
   let saveTimer
   let ownRevisions = []
   let deferred = null
+  // draw.io merges a revision against the last one it loaded or merged, its shadow, not against
+  // what the tab saved since. When the tab saved its own edits after that, a merge can keep a local
+  // state the file no longer has, such as a page emptied in the editor and then restored on disk.
+  let shadowXml = null
+  let verify = null
+  let verifyEdit = null  // An autosave that arrived while the merge result was being checked
   let shownXml = null
   let probe = null
 
@@ -149,6 +155,14 @@
     })
   }
 
+  function compressed(xml) {
+    // draw.io may store a page as base64 text instead of an <mxGraphModel> element.
+    const list = pages(xml)
+    return !list || [...new DOMParser().parseFromString(xml, "application/xml")
+      .querySelectorAll("diagram")].some(page => !page.querySelector(":scope > mxGraphModel")
+        && page.textContent.trim() !== "")
+  }
+
   function samePages(a, b) {
     // Page order, names and cells. Scroll position (dx, dy) and other view settings are left out.
     // An ID or name only one side has is one draw.io generated, not a change.
@@ -214,16 +228,18 @@
 
   function fail() {
     clearTimeout(watchdog)
-    const merged = pending
+    const merged = pending || verify?.merged
     failed = true
     pending = null
+    verify = null
+    verifyEdit = null
     keepDeferred(merged)
     status()
   }
 
   function update() {
-    if (ready && latest && !pending && !probe && !failed && !draft && latest.version !== shown) {
-      pending = latest
+    if (ready && latest && !pending && !probe && !verify && !failed && !draft && latest.version !== shown) {
+      pending = {...latest, stale: Boolean(shown && shadowXml && !samePages(shadowXml, shownXml))}
       if (shown) send({action: "merge", xml: pending.xml})
       else send({action: "load", xml: pending.xml, readOnly: false, autosave: 1})
       watchdog = setTimeout(fail, 15000)
@@ -285,6 +301,9 @@
     shown = null
     pending = null
     deferred = null
+    shadowXml = null
+    verify = null
+    verifyEdit = null
     latency = ""
     clearTimeout(watchdog)
     watchdog = setTimeout(fail, 30000)
@@ -305,11 +324,38 @@
       pending = null
       shown = null
       deferred = null
+      shadowXml = null
+      verify = null
+      verifyEdit = null
       update()
+    } else if (verify && (message.event === "export" || message.error)) {
+      clearTimeout(watchdog)
+      const {merged, target} = verify
+      const edit = verifyEdit
+      verify = null
+      verifyEdit = null
+      const xml = typeof message.xml === "string" ? message.xml : null
+      // Accept the merge when the result cannot be checked: an error, no XML, or compressed pages.
+      // A user edit made meanwhile also wins over a reload, which would throw it away.
+      if (edit !== null || xml === null || compressed(xml) || samePages(xml, merged.xml)) {
+        if (edit !== null && !samePages(edit, merged.xml)) deferred = edit
+        keepDeferred(merged)
+        if (target && !draft) showPage(target)
+        update()
+      } else {
+        // The merge kept local state the file lost meanwhile. The file is the truth: load it whole.
+        deferred = null
+        // Not stale any more: a load replaces the shadow, so do not check it again.
+        pending = {...merged, stale: false, reload: true, target}
+        send({action: "load", xml: merged.xml, readOnly: false, autosave: 1})
+        watchdog = setTimeout(fail, 15000)
+        status()
+      }
     } else if (message.event === "autosave" && shown && typeof message.xml === "string") {
       // draw.io also emits autosave while applying a merge, before its acknowledgement.
       // Keep the last one and decide after the merge whether it holds a user edit.
       if (pending) deferred = message.xml
+      else if (verify) verifyEdit = message.xml
       else if (!saving && samePages(message.xml, shownXml)) {
         // Switching pages or scrolling also autosaves. Nothing changed, so keep the file as it is,
         // and merge a revision that waited for the draft.
@@ -325,7 +371,7 @@
     } else if (message.error && pending && message.error !== "unknownMessage") {
       // An unknown message is only our page probe on an older editor; the probe timer handles it.
       fail()
-    } else if (pending && message.event === (shown ? "merge" : "load")) {
+    } else if (pending && message.event === (shown && !pending.reload ? "merge" : "load")) {
       clearTimeout(watchdog)
       if (shown) {
         const elapsed = Math.max(0, Date.now() - pending.modified)
@@ -333,11 +379,19 @@
       }
       if (!shown) send({action: "fit", border: 28, maxScale: 1.4})
       const merged = pending
-      const target = shown ? changedPage(shownXml, merged.xml) : null
+      const target = merged.reload ? merged.target : shown ? changedPage(shownXml, merged.xml) : null
       shown = merged.version
       shownXml = merged.xml
+      shadowXml = merged.xml
       pending = null
       pageHint.hidden = true
+      if (merged.stale) {
+        // Check what the merge produced before trusting it; the reply arrives as an export event.
+        verify = {merged, target}
+        send({action: "export", format: "xml"})
+        watchdog = setTimeout(fail, 15000)
+        return
+      }
       // draw.io autosaves during every merge; only a real user edit becomes a draft here.
       keepDeferred(merged)
       if (target && !draft) showPage(target)
