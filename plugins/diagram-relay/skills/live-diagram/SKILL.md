@@ -19,8 +19,16 @@ The user can describe a diagram or ask for a change in plain language. The insta
    - If the second line starts with `Attached`, another session's relay already serves this file and the command has exited. Use its URL; there is no process of yours to keep or stop.
    - When an edit result contains `"relay": "stopped"`, the relay ended without being stopped with Ctrl+C, so an open tab no longer receives changes. If you started or attached to the relay in this conversation and the user has not asked to stop it, start it again with the same command; the open tab reconnects. Otherwise mention it once and continue editing the file.
 3. **Open the editor once.** Open one tab with that URL if the host supports it, otherwise share the URL. When the relay came back on the file's previous port, the user's open tab reconnects: say so instead of opening another tab. The viewer passes the XML to the draw.io frame at embed.diagrams.net. If the user requires fully offline operation, work on the file only and explain that limit. Keep the active file path and viewer URL in context, and mention the URL once rather than in every reply.
-4. **Get oriented in an existing file.** Run `inspect FILE --summary` once. It outlines every page with nodes nested in their groups, as `label [id]`. Then use `inspect --page` or `--match` for the part you edit.
+4. **Get oriented in an existing file.** Run `inspect FILE --summary` once. It outlines every page with nodes nested in their groups, as `label [id]` in reading order. Add `--geometry` when the position matters. Then use `inspect --page` or `--match` for the part you edit.
 5. **Edit.** Choose the editing method for each follow-up using the rules below. Save to the same file so the open viewer receives the change. When the user ends a session, stop only its own server process.
+
+## Build a diagram from other pages
+
+When the user asks for a diagram based on what other pages or files already hold, such as a context diagram from an architecture page and a board of sticky-note requirements:
+
+1. Read the sources with `inspect FILE --summary --geometry`. Nodes come top to bottom, then left to right; labels keep their lines and list items. Positions are page coordinates, so notes under the same heading or in the same column belong together. A page with more than 60 nodes is cut off; read it in full with `inspect --summary --geometry --page PAGE_ID`, which keeps the same order and page coordinates. Plain `inspect --geometry` gives bounds relative to each node's group. Another file works the same way; `recent` helps find it.
+2. Put the result on a new page of the active file with `add_page` or `replace --page`, so it opens in the same tab. Leave the source pages unchanged unless the user asks otherwise.
+3. Reflect every source item in the new diagram or deliberately leave it out. In the reply, list what you left out or could not place, and name the sources you used.
 
 ## Choose XML or JSON
 
