@@ -111,13 +111,8 @@ class DiagramTests(unittest.TestCase):
 
 
 
-class ResumeTests(unittest.TestCase):
-    def setUp(self):
-        isolated_home(self)
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.file = (Path(directory.name) / "design.drawio").resolve()
-        self.file.write_bytes((ROOT / "examples/service.drawio").read_bytes())
+class RelayProcess:
+    """Run relay.py as the agent does, against this test's file."""
 
     def run_relay(self, *args, **kwargs):
         return subprocess.run([sys.executable, str(ROOT / "relay.py"), *args], text=True,
@@ -135,6 +130,15 @@ class ResumeTests(unittest.TestCase):
     def stop(self, proc):
         proc.terminate()
         proc.wait(10)
+
+
+class ResumeTests(RelayProcess, unittest.TestCase):
+    def setUp(self):
+        isolated_home(self)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.file = (Path(directory.name) / "design.drawio").resolve()
+        self.file.write_bytes((ROOT / "examples/service.drawio").read_bytes())
 
     def test_second_start_attaches_and_restart_reuses_the_port(self):
         first, url = self.start()
@@ -244,7 +248,7 @@ class ResumeTests(unittest.TestCase):
 
 
 
-class PluginUpdateTests(unittest.TestCase):
+class PluginUpdateTests(RelayProcess, unittest.TestCase):
     def setUp(self):
         isolated_home(self)
         directory = tempfile.TemporaryDirectory()
@@ -277,6 +281,57 @@ class PluginUpdateTests(unittest.TestCase):
         with opener.open(request, timeout=10) as response:
             self.assertEqual(response.status, 200)
         self.assertEqual(self.file.read_bytes(), changed)
+
+
+    def test_status_reports_the_relay_process(self):
+        proc, url = self.start()
+        data = registry.status(int(url.rsplit(":", 1)[1].strip("/")))
+        self.assertEqual(data, {"path": str(self.file), "pid": proc.pid})
+
+    def test_stop_ends_the_relay_of_this_file_only(self):
+        other = self.file.with_name("other.drawio")
+        other.write_bytes(self.file.read_bytes())
+        proc, url = self.start()
+        number = int(url.rsplit(":", 1)[1].strip("/"))
+        # A stale record that points another file at this port must not stop this relay.
+        registry.remember(other.resolve(), port=number)
+        result = self.run_relay("stop", str(other))
+        self.assertEqual(json.loads(result.stdout), {"stopped": False, "status": "not_running"})
+        self.assertIsNone(proc.poll())
+        result = self.run_relay("stop", str(self.file))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"stopped": True, "port": number, "pids": [proc.pid]})
+        proc.wait(10)
+        self.assertIsNone(registry.live_url(self.file, number))
+        self.assertTrue(registry.entry(self.file)["closed"])
+        self.assertEqual(json.loads(self.run_relay("stop", str(self.file)).stdout)["status"], "not_running")
+
+    @unittest.skipIf(os.name == "nt" or not shutil.which("lsof"), "needs lsof")
+    def test_stop_finds_an_old_relay_without_a_pid_by_its_port(self):
+        # Relays before 0.8.1 answer /status without their PID.
+        old = self.file.parent / "old" / "relay.py"
+        old.parent.mkdir()
+        old.write_text(
+            "import json, sys\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        body = json.dumps({'path': sys.argv[1]}).encode()\n"
+            "        self.send_response(200); self.send_header('Content-Length', str(len(body)))\n"
+            "        self.end_headers(); self.wfile.write(body)\n"
+            "    def log_message(self, *args): pass\n"
+            "server = HTTPServer(('127.0.0.1', 0), H)\n"
+            "print(server.server_port, flush=True)\n"
+            "server.serve_forever()\n", encoding="utf-8")
+        proc = subprocess.Popen([sys.executable, str(old), str(self.file)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.terminate)
+        number = int(proc.stdout.readline())
+        registry.remember(self.file, port=number)
+        result = self.run_relay("stop", str(self.file))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["pids"], [proc.pid])
+        proc.wait(10)
 
 
 if __name__ == "__main__":

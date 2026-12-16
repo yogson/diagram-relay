@@ -86,8 +86,11 @@
     else if (saveError === "conflict") text = local(
       "File changed on disk · draft not saved", "Файл изменился на диске · черновик не сохранён")
     else if (saveError === "server") text = local(
-      "Relay error · draft not saved · restart the relay, the draft stays here",
-      "Ошибка relay · черновик не сохранён · перезапустите relay, черновик останется во вкладке")
+      "Relay not responding · draft not saved · restart the relay, the draft stays here",
+      "Relay не отвечает · черновик не сохранён · перезапустите relay, черновик останется во вкладке")
+    else if (saveError === "write") text = local(
+      "Could not write the file · draft not saved · check the file, then Retry",
+      "Не удалось записать файл · черновик не сохранён · проверьте файл и нажмите «Повторить»")
     else if (saveError) text = local("Autosave failed · draft not saved", "Ошибка автосохранения · черновик не сохранён")
     else if (!connected) text = draft ? local("Offline · draft not saved", "Нет связи · черновик не сохранён")
       : local("Connecting to file…", "Подключение к файлу…")
@@ -239,8 +242,9 @@
         delay = 250
       } else if (response.status === 412) {
         saveError = "conflict"
-      } else if (response.status >= 500) {
-        saveError = "server"
+      } else if (response.status === 500) {
+        // The relay is fine but could not write the file: permissions, a full disk or a lock.
+        saveError = "write"
       } else if (!response.ok) {
         saveError = "failed"
       } else {
@@ -255,7 +259,7 @@
         if (draft === xml) draft = null
       }
     } catch {
-      // The relay dropped the request: it crashed or stopped. A restarted relay picks the draft up.
+      // The relay dropped the request or is gone. A relay that comes back on this port picks the draft up.
       saveError = "server"
     } finally {
       saving = false
@@ -375,7 +379,7 @@
     setTimeout(() => URL.revokeObjectURL(link.href), 1000)
   }
   retry.onclick = () => {
-    if (saveError === "failed" || saveError === "server") {
+    if (saveError === "failed" || saveError === "server" || saveError === "write") {
       saveError = null
       scheduleSave(0)
     } else if (!draft || window.confirm(local(

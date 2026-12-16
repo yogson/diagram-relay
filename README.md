@@ -16,7 +16,7 @@ python3 relay.py examples/service.drawio --open
 
 With the tab open, change the text `Воркер 2` to `Worker B` in the example file and save. Or ask your agent to make the change. The new label appears in the same tab. The example uses Russian labels and covers a load balancer, authentication, three workers, PostgreSQL and Redis.
 
-Move shapes, edit labels or add connections in the draw.io editor to autosave them to the local file. If the file changes before autosave can write, the editor marks the unsaved draft. If the relay fails or stops, the tab says so and keeps the draft; restart the relay with the same command and the tab saves the draft by itself. Download it before reloading the file to recover the latest version on disk.
+Move shapes, edit labels or add connections in the draw.io editor to autosave them to the local file. If the file changes before autosave can write, the editor marks the unsaved draft. If the relay stops responding, the tab says so and keeps the draft. Start the relay again with the same command; when it comes back on the same port, the tab saves the draft by itself. If the command prints `Attached`, the running relay is broken: stop it with `python3 relay.py stop path/to/design.drawio` first. Download it before reloading the file to recover the latest version on disk.
 
 To present your own document, run `python3 relay.py path/to/design.drawio --open`. Omit `--open` to print the link only. A new file gets a free port. Later starts reuse the port the file had before, so a tab you kept open reconnects by itself. If a relay for the file is already running, for example from another agent session, the command prints its link and exits. Use `--port 0` for a fresh free port, or supply a specific port. Stop with Ctrl+C.
 

@@ -71,18 +71,23 @@ def port(path):
     return value if isinstance(value, int) and 0 < value <= 65535 else None
 
 
-def live_url(path, number):
-    """The viewer URL when a relay on this port serves this very file."""
+def status(number):
+    """What a relay on this port reports about itself, or None when nothing answers like a relay."""
     if not number:
         return None
-    url = f"http://127.0.0.1:{number}/"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(url + "status", timeout=STATUS_TIMEOUT) as response:
-            served = json.loads(response.read(4096)).get("path")
-    except (OSError, ValueError, AttributeError):
+        with opener.open(f"http://127.0.0.1:{number}/status", timeout=STATUS_TIMEOUT) as response:
+            data = json.loads(response.read(4096))
+    except (OSError, ValueError):
         return None
-    return url if served == str(path) else None
+    return data if isinstance(data, dict) else None
+
+
+def live_url(path, number):
+    """The viewer URL when a relay on this port serves this very file."""
+    data = status(number)
+    return f"http://127.0.0.1:{number}/" if data and data.get("path") == str(path) else None
 
 
 def page_names(path):
