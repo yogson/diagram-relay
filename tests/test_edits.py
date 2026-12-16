@@ -478,6 +478,9 @@ class EditTests(unittest.TestCase):
             {"op": "add_node", "id": "queue", "label": "Queue", "placement": {"below": "api"}},
             {"op": "add_node", "id": "far", "label": "Far", "placement": {"x": 0, "y": 0}}]})
         before = self.nodes()
+        api, db, queue = (before[key]["bounds"] for key in ("api", "db", "queue"))
+        self.assertEqual(db[0], api[0] + api[2] + edits.GAP)
+        self.assertEqual(queue[1], api[1] + api[3] + edits.GAP)
         result = self.cli("apply", data={"page": "p", "operations": [
             {"op": "set_kind", "id": "api", "kind": "group"},
             {"op": "add_node", "id": "w1", "label": "W1", "parent": "api"},

@@ -21,7 +21,8 @@ import zlib
 from relay import MAX_BYTES, read_snapshot, validate_diagram
 
 ROOT_PAGE = "main"
-GAP = 32
+GAP = 64  # Default distance from the anchor node and between stacked nodes.
+CLEARANCE = 32  # Minimum distance a placed node keeps from other nodes.
 ID_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\Z")
 STYLES = {
     "client": ("rounded=1;arcSize=42;fillColor=#F1F5F9;strokeColor=#64748B;", 130, 62),
@@ -455,7 +456,7 @@ def nearest_slot(direction, anchor, size, obstacles):
 
     # The obstacles define candidate lanes. At each lane, move outward only as
     # far as needed. Score distance from the ideal slot, keeping stable ties.
-    zones = [(x - cross_size - GAP, x + w + GAP, y - main_size - GAP, y + h + GAP)
+    zones = [(x - cross_size - CLEARANCE, x + w + CLEARANCE, y - main_size - CLEARANCE, y + h + CLEARANCE)
              for x, y, w, h in rectangles]
     lanes = {cross} | {boundary for left, right, _, _ in zones for boundary in (left, right)}
     best = None
