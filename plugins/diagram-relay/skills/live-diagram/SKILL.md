@@ -1,6 +1,6 @@
 ---
 name: live-diagram
-description: Use Diagram Relay when the user asks for Diagram Relay, a live diagram, or live edits to a draw.io architecture or flow diagram. Start the bundled relay and keep one file and one auto-updating editor tab across turns.
+description: Use Diagram Relay when the user asks for Diagram Relay, a live diagram, live edits to a draw.io architecture or flow diagram, or to continue, reopen or extend a diagram from an earlier session. Start the bundled relay and keep one file and one auto-updating editor tab across turns.
 ---
 
 # Live diagram
@@ -11,10 +11,16 @@ Keep a single editable .drawio file as the source for the conversation. Each fil
 
 The user can describe a diagram or ask for a change in plain language. The installed skill includes the viewer and edit commands. Resolve `scripts/relay.py` from this skill directory.
 
-1. For a new diagram, choose an unused descriptive filename in the user's working directory. Build the first complete diagram as draw.io XML. For an edit, reuse the file the user names or the file active in this conversation.
-2. Run `python3 "<absolute skill directory>/scripts/relay.py" "<absolute file path>" --port 0` as a long-running process. Take the viewer URL from stdout. When an existing healthy relay serves this file, reuse its URL and process.
-3. Open one tab with that URL if the host supports it. Otherwise share the URL. The viewer passes the XML to the draw.io frame at embed.diagrams.net. If the user requires fully offline operation, work on the file only and explain that limit. Keep the active file path, viewer URL and process handle in context. A brief first reply can confirm the diagram and link to it.
-4. Choose the editing method for each follow-up using the rules below. Save to the same file so the open viewer receives the change. When the server stops unexpectedly, restart on the previous port if available so the open page reconnects. When the user ends a session, stop only its own server process.
+1. **Pick the file.**
+   - For a new diagram, choose an unused descriptive filename in the user's working directory. Build the first complete diagram as draw.io XML.
+   - For an edit, reuse the file the user names or the file active in this conversation.
+   - When the user wants to continue a diagram from earlier, for example from another session, and names no file, run `python3 "<absolute skill directory>/scripts/relay.py" recent`. It lists recently used diagrams, newest first, with their pages, last change and the URL of a running relay. Take the obvious match, such as the newest one in the working directory or the one whose pages fit the request. If several fit, ask with a short list of names and pages.
+2. **Start or attach the relay.** Run `python3 "<absolute skill directory>/scripts/relay.py" "<absolute file path>"` as a long-running background process. Do not pass `--port`: the relay reuses the port this file had before, so a tab the user still has open reconnects by itself, and a new file gets a free port. Take the viewer URL from the first line of stdout.
+   - If the second line starts with `Attached`, another session's relay already serves this file and the command has exited. Use its URL; there is no process of yours to keep or stop.
+   - When an edit result contains `"relay": "stopped"`, the tab no longer receives changes. Start the relay again with the same command; the open tab reconnects.
+3. **Open the editor once.** Open one tab with that URL if the host supports it, otherwise share the URL. When the relay came back on the file's previous port, the user's open tab reconnects: say so instead of opening another tab. The viewer passes the XML to the draw.io frame at embed.diagrams.net. If the user requires fully offline operation, work on the file only and explain that limit. Keep the active file path and viewer URL in context, and mention the URL once rather than in every reply.
+4. **Get oriented in an existing file.** Run `inspect FILE --summary` once. It outlines every page with nodes nested in their groups, as `label [id]`. Then use `inspect --page` or `--match` for the part you edit.
+5. **Edit.** Choose the editing method for each follow-up using the rules below. Save to the same file so the open viewer receives the change. When the user ends a session, stop only its own server process.
 
 ## Choose XML or JSON
 

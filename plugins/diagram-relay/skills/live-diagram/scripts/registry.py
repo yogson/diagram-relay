@@ -1,0 +1,111 @@
+"""Remember recent diagrams and their relay ports so a later session can resume one."""
+import contextlib
+import json
+import os
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+LIMIT = 50
+STATUS_TIMEOUT = 0.5
+
+
+def home():
+    return Path(os.environ.get("DIAGRAM_RELAY_HOME") or Path.home() / ".diagram-relay")
+
+
+@contextlib.contextmanager
+def locked():
+    directory = home()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / "recent.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def load():
+    try:
+        data = json.loads((home() / "recent.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = data.get("diagrams") if isinstance(data, dict) else None
+    return {key: value for key, value in entries.items() if isinstance(value, dict)} \
+        if isinstance(entries, dict) else {}
+
+
+def remember(path, **fields):
+    """Record activity for a file. The list is a convenience, so failures never stop an edit."""
+    try:
+        with locked():
+            entries = load()
+            entry = entries.get(str(path), {})
+            entry.update(fields, seen=time.time())
+            entries[str(path)] = entry
+            kept = sorted(entries.items(), key=lambda item: item[1].get("seen", 0), reverse=True)[:LIMIT]
+            target = home() / "recent.json"
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent,
+                                             prefix=".recent-", delete=False) as out:
+                json.dump({"diagrams": dict(kept)}, out, ensure_ascii=False, indent=1)
+            Path(out.name).replace(target)
+    except OSError:
+        pass
+
+
+def port(path):
+    value = load().get(str(path), {}).get("port")
+    return value if isinstance(value, int) and 0 < value <= 65535 else None
+
+
+def live_url(path, number):
+    """The viewer URL when a relay on this port serves this very file."""
+    if number is None:
+        return None
+    url = f"http://127.0.0.1:{number}/"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url + "status", timeout=STATUS_TIMEOUT) as response:
+            served = json.loads(response.read(4096)).get("path")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return url if served == str(path) else None
+
+
+def page_names(path):
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    if root.tag != "mxfile":
+        return ["Page-1"]
+    return [page.get("name") or page.get("id") or "" for page in root.findall("diagram")]
+
+
+def recent(limit=10):
+    """Recently used diagrams that still exist, newest activity first."""
+    found = []
+    for key, entry in load().items():
+        path = Path(key)
+        try:
+            modified = path.stat().st_mtime
+        except OSError:
+            continue
+        found.append((max(modified, entry.get("seen", 0)), path, modified))
+    found.sort(key=lambda item: item[0], reverse=True)
+    diagrams = []
+    for _, path, modified in found[:limit]:
+        url = live_url(path, port(path))
+        diagrams.append({
+            "path": str(path),
+            "pages": page_names(path),
+            "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(modified)),
+            "relay": url,
+        })
+    return {"diagrams": diagrams}

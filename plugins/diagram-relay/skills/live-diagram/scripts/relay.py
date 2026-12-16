@@ -11,6 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+import registry
+
 ASSETS = Path(__file__).parent
 POLL_SECONDS = 0.075
 HEARTBEAT_SECONDS = 10
@@ -59,6 +61,8 @@ def validate_diagram(xml):
 def events(path):
     """Publish only changed versions. Recheck invalid files and recover on the next save."""
     previous = None
+    # Lets an open tab notice that its port now serves another file.
+    file_id = hashlib.sha256(os.fsencode(str(path))).hexdigest()[:16]
     last_sent = time.monotonic()
     invalid = False
     while True:
@@ -69,7 +73,7 @@ def events(path):
                 previous = current
                 invalid = False
                 last_sent = time.monotonic()
-                yield "diagram", snapshot
+                yield "diagram", {**snapshot, "file": file_id}
         except (OSError, ValueError, ET.ParseError):
             previous = None
             if not invalid:
@@ -140,6 +144,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
+        elif self.path == "/status":
+            body = json.dumps({"path": str(self.server.diagram)}, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/events":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -164,25 +176,46 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Use 'relay.py inspect --help', 'relay.py apply --help' or 'relay.py replace --help' for file edits.",
+        epilog="Use 'relay.py inspect --help', 'relay.py apply --help' or 'relay.py replace --help' for file edits. "
+               "'relay.py recent' lists recently used diagrams.",
     )
     parser.add_argument("diagram", type=Path, help="Local UTF-8 draw.io XML file")
-    parser.add_argument("--port", type=int, default=8766, help="Loopback port (0 selects a free port)")
+    parser.add_argument("--port", type=int,
+                        help="Loopback port (0 selects a free port). By default the file's previous port, "
+                             "so an open tab reconnects, or a free port for a new file")
     parser.add_argument("--open", action="store_true", help="Open the draw.io editor in the default browser")
     args = parser.parse_args()
     path = args.diagram.expanduser().resolve()
     if not path.is_file():
         parser.error(f"Cannot find a file at {path}")
-    if not 0 <= args.port <= 65535:
+    if args.port is not None and not 0 <= args.port <= 65535:
         parser.error("Choose a port between 0 and 65535")
-    try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    except OSError as exc:
-        parser.error(f"{exc}. Try --port 0 to use an available port.")
+    previous = registry.port(path)
+    running = registry.live_url(path, args.port or previous)
+    if running:
+        # Another session's relay already serves this file: share its tab instead of a second one.
+        registry.remember(path)
+        print(running, flush=True)
+        print(f"Attached: a running relay already serves {path}. Nothing to stop.", flush=True)
+        if args.open:
+            webbrowser.open(running)
+        return
+    server = None
+    for number in [args.port] if args.port is not None else [previous, 0]:
+        if number is None:
+            continue
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", number), Handler)
+            break
+        except OSError as exc:
+            error = exc
+    if server is None:
+        parser.error(f"{error}. Try --port 0 to use an available port.")
     with server:
         server.diagram = path
         server.authority = f"127.0.0.1:{server.server_port}"
         url = f"http://{server.authority}/"
+        registry.remember(path, port=server.server_port)
         print(url, flush=True)
         print(f"Watching {path}. Press Ctrl+C to stop.", flush=True)
         if args.open:
@@ -194,6 +227,10 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] in (["recent"], ["recent", "--all"]):
+        print(json.dumps(registry.recent(registry.LIMIT if "--all" in sys.argv else 10),
+                         ensure_ascii=False, indent=1))
+        sys.exit(0)
     if len(sys.argv) > 1 and sys.argv[1] in {"inspect", "apply", "replace"}:
         from edits import main as edit_main
         sys.exit(edit_main(sys.argv[1:]))
