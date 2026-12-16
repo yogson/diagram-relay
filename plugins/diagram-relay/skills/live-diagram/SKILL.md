@@ -45,7 +45,7 @@ When the user asks for a diagram based on what other pages or files already hold
 
 - **Use XML for composition.** Write draw.io XML for a new diagram, a large new section, or a substantial rearrangement of blocks and connections.
 - **Use JSON for edits within the existing layout.** Use `apply` to rename, add or move a node, or change its connections. Batch related changes and small independent edits.
-- **Use `add_sequence` for sequence diagrams.** List participants and messages; the relay lays out lifelines and attached arrows. Do not write sequence XML by hand.
+- **Use `add_sequence` for sequence diagrams.** List participants and messages; the relay lays out lifelines and attached arrows, and draws `alt`, `opt` and `loop` fragments. Do not write sequence XML by hand.
 - **Use page commands for pages.** Add, rename or remove a page with JSON. Write or rebuild a single page with `replace --page`, never by rewriting the whole file.
 - **Use a targeted XML edit for visual details outside the JSON commands.** Change only the affected cells when adjusting a shape or the route of a connection.
 
@@ -109,7 +109,18 @@ EOF
               {"note": "401 on a wrong password"}]}
 ```
 
-Participants take the node kinds for colour. Messages run top to bottom; `reply: true` draws a dashed return arrow, and a message to the same participant draws a loop. `divider` adds a titled band across the frame, `note` a line of italic text. Lifelines get IDs like `login.client`, rows `login.msg-1`, `login.divider-3`, `login.note-5`. To change a sequence, remove the frame with `cascade: true` and add it again in the same batch, passing the revision from the last apply. Put several sequences on one page by placing each new frame `below` the previous one.
+Participants take the node kinds for colour. Messages run top to bottom; `reply: true` draws a dashed return arrow, and a message to the same participant draws a loop. `divider` adds a titled band across the frame, `note` a line of italic text.
+
+For branches, options and repeats, use a fragment in place of a message. It draws a UML combined fragment box around its messages:
+
+```json
+{"fragment": "alt", "label": "password ok",
+ "messages": [{"from": "auth", "to": "client", "label": "tokens", "reply": true}],
+ "else": [{"label": "wrong password",
+           "messages": [{"from": "auth", "to": "client", "label": "401", "reply": true}]}]}
+```
+
+`fragment` is `alt`, `opt`, `loop`, `par`, `break` or `critical`. `label` is the guard, shown as `[label]`. `else` holds further sections, separated by a dashed line, for `alt` and `par` only; a section without `label` shows `[else]`. Fragments nest up to 3 deep. When the user asks for if/else, conditions or error branches in a sequence, use fragments, not dividers and not hand-written XML. Lifelines get IDs like `login.client`, rows `login.msg-1`, `login.divider-3`, `login.note-5`, fragments `login.frag-1`. To change a sequence, remove the frame with `cascade: true` and add it again in the same batch, passing the revision from the last apply. Put several sequences on one page by placing each new frame `below` the previous one.
 
 Placement is an object with `x` and `y`, or one of `above`, `below`, `left`, and `right` mapped to an existing node ID. Inside a group, `x` and `y` are relative to the group and the anchor must be in the same group. Place relative to a nearby node when possible. `below` and `above` centre the node on the anchor, `left` and `right` align their middles, so no further alignment is needed. The relay adjusts the position to avoid overlap without moving neighbours. A group that grows to fit its nodes pushes the nodes beyond its right and bottom edges aside.
 

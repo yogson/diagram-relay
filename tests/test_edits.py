@@ -280,6 +280,117 @@ class EditTests(unittest.TestCase):
         self.assertFalse(any(node["id"].startswith("login") for node in remaining["nodes"]))
         self.assertEqual(remaining["edges"], before_edges(before))
 
+    def test_sequence_fragments_wrap_their_messages(self):
+        before = self.cli("inspect")
+        result = self.batch(before, {
+            "op": "add_sequence", "id": "flow", "title": "Auth",
+            "participants": [{"id": "client", "label": "Client"}, {"id": "auth", "label": "Auth"}],
+            "messages": [
+                {"from": "client", "to": "auth", "label": "login"},
+                {"fragment": "alt", "label": "password ok", "messages": [
+                    {"from": "auth", "to": "client", "label": "tokens", "reply": True}],
+                 "else": [{"label": "wrong password", "messages": [
+                     {"from": "auth", "to": "client", "label": "401", "reply": True},
+                     {"fragment": "opt", "label": "[5 failures]", "messages": [
+                         {"from": "auth", "to": "client", "label": "429", "reply": True}]}]}]},
+                {"from": "client", "to": "auth", "label": "after"}]})
+        self.assertNotIn("warnings", result)
+        after = self.cli("inspect", "--geometry", "--style")
+        nodes = {node["id"]: node for node in after["nodes"]}
+        edges = {edge["id"]: edge for edge in after["edges"]}
+        outer, inner = nodes["flow.frag-1"], nodes["flow.frag-2"]
+        self.assertEqual((outer["label"], inner["label"]), ("alt", "opt"))
+        self.assertIn("shape=umlFrame", outer["style"])
+        self.assertNotIn("container=1", outer["style"])
+        self.assertEqual(nodes["flow.frag-1-label"]["label"], "[password ok]")
+        self.assertEqual(nodes["flow.frag-1-else-1-label"]["label"], "[wrong password]")
+        self.assertEqual(nodes["flow.frag-2-label"]["label"], "[5 failures]")
+        lifeline = nodes["flow.client"]["bounds"]
+
+        def row_y(edge_id):
+            fraction = float(re.search(r"exitY=([0-9.]+)", edges[edge_id]["style"]).group(1))
+            return lifeline[1] + fraction * lifeline[3]
+
+        def inside(box, y):
+            return box["bounds"][1] < y < box["bounds"][1] + box["bounds"][3]
+
+        rows = {edge["label"]: edge["id"] for edge in after["edges"] if edge["id"].startswith("flow.msg-")}
+        self.assertFalse(inside(outer, row_y(rows["login"])))
+        self.assertFalse(inside(outer, row_y(rows["after"])))
+        self.assertTrue(all(inside(outer, row_y(rows[label])) for label in ("tokens", "401", "429")))
+        self.assertTrue(inside(inner, row_y(rows["429"])))
+        self.assertFalse(any(inside(inner, row_y(rows[label])) for label in ("tokens", "401")))
+        divider = nodes["flow.frag-1-else-1"]["bounds"]
+        self.assertTrue(row_y(rows["tokens"]) < divider[1] < row_y(rows["401"]))
+        ox, _, ow, _ = outer["bounds"]
+        ix, _, iw, _ = inner["bounds"]
+        self.assertTrue(ox < ix and ix + iw < ox + ow)
+
+    def test_sequence_fragments_reject_bad_shapes_without_writing(self):
+        before = self.cli("inspect")
+        base = {"op": "add_sequence", "id": "seq",
+                "participants": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}
+        message = {"from": "a", "to": "b", "label": "x"}
+
+        def nest(depth):
+            return message if depth == 0 else {"fragment": "opt", "messages": [nest(depth - 1)]}
+
+        for messages in ([{"fragment": "maybe", "messages": [message]}],
+                         [{"fragment": "opt", "messages": [message], "else": [{"messages": [message]}]}],
+                         [{"fragment": "loop", "messages": []}],
+                         [nest(4)]):
+            error = self.batch(before, {**base, "messages": messages}, code=2)
+            self.assertEqual(error["error"], "invalid_edit", messages)
+        self.assertEqual(self.file.read_bytes(), self.original)
+        self.batch(before, {**base, "messages": [nest(3)]})
+
+    def test_sequence_keeps_its_height_and_participant_ids(self):
+        before = self.cli("inspect")
+        self.batch(before, {
+            "op": "add_sequence", "id": "plain",
+            "participants": [{"id": "note-1-store", "label": "Store"}, {"id": "msg-2-api", "label": "API"}],
+            "messages": [{"from": "note-1-store", "to": "msg-2-api", "label": "a"},
+                         {"from": "msg-2-api", "to": "note-1-store", "label": "b", "reply": True}]})
+        nodes = {node["id"]: node for node in self.cli("inspect", "--geometry")["nodes"]}
+        # Header, half a row, two rows and half a row, as before fragments existed.
+        self.assertEqual(nodes["plain.note-1-store"]["bounds"][3],
+                         edits.SEQ_HEADER + edits.SEQ_ROW * 3)
+        latest = self.cli("inspect")
+        error = self.batch(latest, {
+            "op": "add_sequence", "id": "taken", "participants": [{"id": "frag-1-x", "label": "X"}],
+            "messages": [{"from": "frag-1-x", "to": "frag-1-x", "label": "x"}]}, code=2)
+        self.assertEqual(error["error"], "invalid_edit")
+
+    def test_fragments_let_clicks_through_and_frame_their_dividers(self):
+        before = self.cli("inspect")
+        self.batch(before, {
+            "op": "add_sequence", "id": "retry",
+            "participants": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+            "messages": [{"fragment": "loop", "label": "until ok", "messages": [
+                {"divider": "retry"}, {"note": "backoff"}, {"from": "a", "to": "b", "label": "call"}]}]})
+        nodes = {node["id"]: node for node in self.cli("inspect", "--geometry", "--style")["nodes"]}
+        for key in ("retry.frag-1", "retry.frag-1-label"):
+            self.assertIn("pointerEvents=0", nodes[key]["style"])
+        bx, _, bw, _ = nodes["retry.frag-1"]["bounds"]
+        for key in ("retry.divider-1", "retry.note-2"):
+            x, _, w, _ = nodes[key]["bounds"]
+            self.assertTrue(bx < x and x + w < bx + bw, key)
+
+    def test_nodes_in_a_hand_made_uml_frame_still_warn_on_overlap(self):
+        def overlaps(inner):
+            xml = ('<mxfile><diagram id="d" name="D"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+                   '<mxCell id="box" vertex="1" parent="1" style="shape=umlFrame;container=1;">'
+                   '<mxGeometry x="0" y="0" width="600" height="400" as="geometry"/></mxCell>'
+                   f'<mxCell id="{inner}p" vertex="1" parent="box" value="P">'
+                   '<mxGeometry x="20" y="40" width="120" height="60" as="geometry"/></mxCell>'
+                   f'<mxCell id="{inner}q" vertex="1" parent="box" value="Q">'
+                   '<mxGeometry x="60" y="60" width="120" height="60" as="geometry"/></mxCell>'
+                   '</root></mxGraphModel></diagram></mxfile>')
+            return edits.Document(xml).model("d").overlaps()
+
+        self.assertEqual(overlaps(""), {("p", "q")})  # Nodes a user put in a UML frame
+        self.assertEqual(overlaps("box."), set())  # Cells add_sequence laid out in its frame
+
     def test_sequence_rejects_unknown_participants_without_writing(self):
         before = self.cli("inspect")
         error = self.batch(before, {
