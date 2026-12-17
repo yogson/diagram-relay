@@ -9,6 +9,8 @@ from unittest import mock
 from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "plugins/diagram-relay/skills/live-diagram/scripts"))
+import edits  # noqa: E402
 EMPTY = ('<mxfile><diagram id="p" name="Page"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
          "</root></mxGraphModel></diagram></mxfile>")
 
@@ -40,6 +42,220 @@ class KindTests(unittest.TestCase):
     def node(self, cell_id):
         found = self.cli("inspect", "--geometry", "--style")
         return next(node for node in found["nodes"] if node["id"] == cell_id)
+
+    def editor_edit(self, change):
+        """Change the file the way the editor's autosave does."""
+        root = ET.parse(self.file).getroot()
+        change({cell.get("id"): cell for cell in root.iter("mxCell")})
+        data = ET.tostring(root, encoding="utf-8")
+        revision = self.cli("inspect")["revision"]
+        edits.replace_diagram(self.file.resolve(), data, revision, autosave=True)
+
+    def build_chain(self):
+        self.ops({"op": "add_node", "id": "client", "label": "Client"},
+                 {"op": "add_node", "id": "lb", "label": "Load Balancer"},
+                 {"op": "add_node", "id": "api", "label": "API"},
+                 {"op": "add_node", "id": "auth", "label": "Auth"},
+                 {"op": "connect", "from": "client", "to": "lb", "id": "e1"},
+                 {"op": "connect", "from": "lb", "to": "api", "id": "e2"},
+                 {"op": "connect", "from": "lb", "to": "auth", "id": "e3"},
+                 {"op": "layout"})
+
+    def test_layout_keeps_what_the_user_moved_and_reconnected_in_the_editor(self):
+        self.build_chain()
+
+        def change(cells):
+            cells["auth"].find("mxGeometry").set("x", "40")
+            cells["auth"].find("mxGeometry").set("y", "400")
+            style = "".join(part + ";" for part in cells["e3"].get("style").split(";")
+                            if part and not part.startswith(("exit", "entry")))
+            cells["e3"].set("style", style + "exitX=0.5;exitY=1;entryX=0;entryY=0.5;")
+        self.editor_edit(change)
+        result = self.ops({"op": "add_node", "id": "db", "label": "DB"},
+                          {"op": "connect", "from": "api", "to": "db", "id": "e4"},
+                          {"op": "layout"})
+        self.assertEqual(result["changes"][-1]["kept"], ["auth", "e3"])
+        self.assertEqual(self.node("auth")["bounds"][:2], [40, 400])
+        style = self.cell("e3").get("style")
+        self.assertIn("exitX=0.5;exitY=1;entryX=0;entryY=0.5;", style)
+        # The rest is arranged as before: the new node lands after the API.
+        self.assertGreater(self.node("db")["bounds"][0], self.node("api")["bounds"][0])
+        # The next turn keeps them too, though the agent has written the file since.
+        result = self.ops({"op": "set_label", "id": "api", "label": "REST API"}, {"op": "layout"})
+        self.assertEqual(self.node("auth")["bounds"][:2], [40, 400])
+        self.assertIn("exitX=0.5;exitY=1;entryX=0;entryY=0.5;", self.cell("e3").get("style"))
+
+    def test_layout_reset_arranges_the_user_edits_too(self):
+        self.build_chain()
+        placed = self.node("auth")["bounds"][:2]
+        self.editor_edit(lambda cells: cells["auth"].find("mxGeometry").set("x", "900"))
+        result = self.ops({"op": "layout", "reset": True})
+        self.assertNotIn("kept", result["changes"][-1])
+        self.assertEqual(self.node("auth")["bounds"][:2], placed)
+        # After a reset the agent arranges it again, until the user moves it next.
+        self.ops({"op": "move_node", "id": "auth", "placement": {"x": 900, "y": 900}}, {"op": "layout"})
+        self.assertEqual(self.node("auth")["bounds"][:2], placed)
+
+    def test_agent_moves_are_not_mistaken_for_user_edits(self):
+        self.build_chain()
+        self.ops({"op": "move_node", "id": "auth", "placement": {"x": 700, "y": 700}})
+        result = self.ops({"op": "layout"})
+        self.assertNotIn("kept", result["changes"][-1] if result["changes"] else {})
+        self.assertNotEqual(self.node("auth")["bounds"][:2], [700, 700])
+
+    def boxes(self, page="p"):
+        found = self.cli("inspect", "--geometry", "--page", page)
+        return {node["id"]: node["bounds"] for node in found["nodes"] if node.get("bounds")}
+
+    def editor_root(self, change):
+        root = ET.parse(self.file).getroot()
+        change(root)
+        revision = self.cli("inspect")["revision"]
+        edits.replace_diagram(self.file.resolve(), ET.tostring(root, encoding="utf-8"), revision, autosave=True)
+
+    def test_edits_on_a_page_the_agent_did_not_touch_are_remembered(self):
+        self.build_chain()
+        self.ops({"op": "add_page", "id": "q", "name": "Q"},
+                 {"op": "add_node", "id": "x", "label": "X", "page": "q"},
+                 {"op": "add_node", "id": "y", "label": "Y", "page": "q"},
+                 {"op": "connect", "from": "x", "to": "y", "page": "q"}, {"op": "layout", "page": "q"})
+        self.editor_edit(lambda cells: cells["y"].find("mxGeometry").set("y", "600"))
+        self.ops({"op": "set_label", "id": "api", "label": "REST API"})  # On page p only.
+        result = self.cli("apply", data={"page": "q", "operations": [{"op": "layout"}]})
+        self.assertEqual(self.boxes("q")["y"][1], 600)
+        self.assertEqual(result["changes"][-1]["kept"], ["y"])
+
+    def test_on_a_page_the_user_arranged_layout_changes_nothing(self):
+        self.build_chain()
+
+        def change(cells):
+            cells["auth"].find("mxGeometry").set("y", "600")
+            array = ET.SubElement(cells["e2"].find("mxGeometry"), "Array", attrib={"as": "points"})
+            ET.SubElement(array, "mxPoint", x="300", y="500")
+        self.editor_edit(change)
+        result = self.ops({"op": "add_node", "id": "db", "label": "DB", "placement": {"right": "api"}},
+                          {"op": "connect", "from": "api", "to": "db"})
+        before, e2 = self.boxes(), ET.tostring(self.cell("e2"))
+        result = self.ops({"op": "layout"})
+        self.assertEqual(result["changes"][-1], {"op": "layout", "direction": "right", "nodes": 0, "edges": 0,
+                                                 "kept": ["auth", "e2"], "arranged": "nothing"})
+        self.assertEqual(self.boxes(), before)
+        self.assertEqual(ET.tostring(self.cell("e2")), e2)
+        # reset arranges the whole page again, and nothing is the user's any more.
+        result = self.ops({"op": "layout", "reset": True})
+        self.assertNotIn("kept", result["changes"][-1])
+        self.assertEqual(edits.registry.user_cells(self.file.resolve()), {})
+
+    def test_a_page_removed_and_added_again_starts_over(self):
+        self.build_chain()
+        self.ops({"op": "add_page", "id": "q", "name": "Q"}, {"op": "add_node", "id": "x", "label": "X", "page": "q"})
+        self.editor_edit(lambda cells: cells["x"].find("mxGeometry").set("y", "600"))
+        self.ops({"op": "set_label", "id": "api", "label": "REST API"})
+        self.assertIn("x", edits.registry.user_cells(self.file.resolve()).get("q", set()))
+        revision = self.cli("inspect")["revision"]
+        self.cli("apply", data={"revision": revision, "operations": [
+            {"op": "remove_page", "id": "q"}, {"op": "add_page", "id": "q", "name": "Q"},
+            {"op": "add_node", "id": "x", "label": "X", "page": "q"}]})
+        self.assertNotIn("q", edits.registry.user_cells(self.file.resolve()))
+
+    def test_without_the_agent_record_no_marks_are_used(self):
+        self.build_chain()
+        self.editor_edit(lambda cells: cells["auth"].find("mxGeometry").set("y", "700"))
+        self.ops({"op": "set_label", "id": "api", "label": "REST API"})
+        edits.registry.forget_agent_write(self.file.resolve())
+        self.assertEqual(edits.registry.user_cells(self.file.resolve()), {})
+
+    def test_a_group_the_user_resized_keeps_its_size(self):
+        self.build_chain()
+        self.ops({"op": "add_group", "id": "g", "label": "API", "children": ["api"]}, {"op": "layout"})
+        self.editor_edit(lambda cells: cells["g"].find("mxGeometry").set("width", "500"))
+        self.ops({"op": "add_node", "id": "db", "label": "DB"},
+                 {"op": "connect", "from": "lb", "to": "db"}, {"op": "layout"})
+        self.assertEqual(self.boxes()["g"][2], 500)
+
+    def test_a_node_in_a_box_drawn_around_it_stays_inside(self):
+        self.build_chain()
+        api = self.boxes()["api"]
+
+        def change(root):
+            layer = root.find(".//mxCell[@id='1']")
+            parent = root.find(".//root")
+            box = ET.Element("mxCell", id="zone", vertex="1", parent="1", value="", style="rounded=0;fillColor=none;")
+            ET.SubElement(box, "mxGeometry", x=f"{api[0] - 20:g}", y=f"{api[1] - 20:g}",
+                          width=f"{api[2] + 40:g}", height=f"{api[3] + 40:g}", attrib={"as": "geometry"})
+            parent.insert(list(parent).index(layer) + 1, box)
+        self.editor_root(change)
+        self.ops({"op": "set_label", "id": "lb", "label": "LB"})
+        edits.registry.keep_user_cells(self.file.resolve(), {})  # As if the agent had drawn the box.
+        self.editor_edit(lambda cells: cells["api"].find("mxGeometry").set("x", f"{api[0] - 10:g}"))
+        self.ops({"op": "add_node", "id": "cdn", "label": "CDN"},
+                 {"op": "connect", "from": "cdn", "to": "client"}, {"op": "layout"})
+        boxes = self.boxes()
+        zone, api = boxes["zone"], boxes["api"]
+        self.assertTrue(zone[0] <= api[0] and api[0] + api[2] <= zone[0] + zone[2]
+                        and zone[1] <= api[1] and api[1] + api[3] <= zone[1] + zone[3], (zone, api))
+
+    def test_reset_is_for_the_whole_page_only(self):
+        self.build_chain()
+        self.ops({"op": "add_group", "id": "g", "label": "API", "children": ["api"]})
+        failed = self.ops({"op": "layout", "group": "g", "reset": True}, code=2)
+        self.assertEqual(failed["error"], "invalid_edit")
+
+    def test_a_failed_batch_keeps_the_user_marks(self):
+        self.build_chain()
+        self.editor_edit(lambda cells: cells["auth"].find("mxGeometry").set("y", "700"))
+        self.ops({"op": "set_label", "id": "api", "label": "REST API"})
+        marks = edits.registry.user_cells(self.file.resolve())
+        self.assertIn("auth", marks["p"])
+        with mock.patch.object(edits, "MAX_BYTES", 10):
+            with self.assertRaises(edits.EditError):
+                edits.apply(self.file.resolve(), {"page": "p", "operations": [{"op": "layout", "reset": True}]})
+        self.assertEqual(edits.registry.user_cells(self.file.resolve()), marks)
+
+    def test_a_failed_record_of_the_agent_write_leaves_none(self):
+        self.build_chain()
+        record = edits.registry.history_dir(self.file.resolve()) / "agent-write.xml"
+        self.assertTrue(record.exists())
+        with mock.patch.object(edits.registry.os, "replace", side_effect=OSError("disk full")):
+            edits.registry.keep_agent_write(self.file.resolve(), b"<mxfile/>")
+        self.assertFalse(record.exists())
+
+    def test_an_id_removed_and_added_again_is_the_agents(self):
+        self.build_chain()
+        self.editor_edit(lambda cells: cells["e3"].set("source", "client"))
+        self.ops({"op": "remove", "id": "e3"}, {"op": "connect", "from": "lb", "to": "auth", "id": "e3"})
+        self.assertNotIn("e3", edits.registry.user_cells(self.file.resolve()).get("p", set()))
+
+    def test_a_whole_file_from_the_agent_clears_the_user_marks(self):
+        self.build_chain()
+        self.editor_edit(lambda cells: cells["auth"].find("mxGeometry").set("y", "700"))
+        self.ops({"op": "set_label", "id": "api", "label": "REST API"})
+        data = self.file.read_bytes()
+        revision = self.cli("inspect")["revision"]
+        proc = subprocess.run([sys.executable, str(ROOT / "relay.py"), "replace", str(self.file), "--revision", revision],
+                              input=data.replace(b"REST API", b"Public API"), capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        result = self.ops({"op": "layout"})
+        self.assertNotIn("kept", result["changes"][-1])
+
+    def test_a_page_drawn_in_the_editor_is_the_users(self):
+        self.build_chain()
+
+        def change(root):
+            page = ET.SubElement(root, "diagram", id="hand", name="Hand")
+            model = ET.SubElement(page, "mxGraphModel")
+            cells = ET.SubElement(model, "root")
+            ET.SubElement(cells, "mxCell", id="0")
+            ET.SubElement(cells, "mxCell", id="1", parent="0")
+            for key, x in (("a", 500), ("b", 40)):
+                cell = ET.SubElement(cells, "mxCell", id=key, value=key.upper(), vertex="1", parent="1", style="rounded=1;")
+                ET.SubElement(cell, "mxGeometry", x=str(x), y="300", width="120", height="60", attrib={"as": "geometry"})
+            edge = ET.SubElement(cells, "mxCell", id="ab", edge="1", parent="1", source="a", target="b", style="")
+            ET.SubElement(edge, "mxGeometry", relative="1", attrib={"as": "geometry"})
+        self.editor_root(change)
+        result = self.cli("apply", data={"page": "hand", "operations": [{"op": "layout"}]})
+        self.assertEqual(self.boxes("hand")["a"][:2], [500, 300])
+        self.assertEqual(self.boxes("hand")["b"][:2], [40, 300])
 
     def test_c4_elements_say_what_they_are(self):
         self.ops({"op": "add_node", "id": "user", "kind": "person", "label": "Customer", "description": "Buys books"},

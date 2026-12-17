@@ -389,6 +389,7 @@ class Page:
             raise EditError("Expected a draw.io graph with a root", "invalid_diagram")
         self.cells = {}
         self.pushed = set()  # Nodes an operation moved aside to make room
+        self.user_edits = set()  # Cells changed in the editor since the agent's last write: layout keeps them
         for element in self.root:
             cell = element if element.tag == "mxCell" else element.find("mxCell")
             if cell is not None:
@@ -1458,8 +1459,11 @@ def arrange_scope(page, direction, group):
 
 
 def arrange_nodes(page, operation):
-    """Lay the nodes of a page, or of one group, out in layers along the connections."""
-    fields(operation, (), ("direction", "group"))
+    """Lay the nodes of a page, or of one group, out in layers along the connections.
+
+    A page the user arranged in the editor (see `user_edits`) is left as it is unless `reset`
+    is given."""
+    fields(operation, (), ("direction", "group", "reset"))
     direction = operation.get("direction", "right")
     if direction not in ("right", "down"):
         raise EditError("direction must be right or down")
@@ -1468,6 +1472,14 @@ def arrange_nodes(page, operation):
         group = page.vertex(string(operation["group"], "group"))
         if not group.group:
             raise EditError(f"{group.id!r} is not a group", id=group.id)
+    if flag(operation, "reset"):
+        if group is not None:
+            raise EditError("reset arranges the whole page; do not pass group with it")
+        page.user_edits = set()  # Arranged again: nothing on the page is the user's any more.
+    else:
+        kept = sorted(key for key in page.user_edits if key in page.cells)
+        if kept:
+            return {"direction": direction, "nodes": 0, "edges": 0, "kept": kept[:20], "arranged": "nothing"}
 
     # Inner groups first: a group has its final size before the nodes around it are placed.
     scopes = sorted((cell for cell in page.cells.values() if cell.group
@@ -1796,6 +1808,9 @@ def atomic_save(path, data, revision, autosave=False):
         # Keep what this write replaces: a page deleted by accident can then be restored.
         registry.keep_version(path, snapshot["version"], snapshot["xml"].encode("utf-8"), autosave)
         name.replace(path)
+        if not autosave:
+            # What the agent wrote: cells that differ from it later were changed in the editor.
+            registry.keep_agent_write(path, data)
         return hashlib.sha256(data).hexdigest()
     finally:
         if name is not None:
@@ -1813,7 +1828,11 @@ def replace_diagram(path, data, revision, autosave=False):
         if snapshot["version"] == proposed:
             return {"revision": proposed}
         require_revision(snapshot, revision)
-        return {"revision": atomic_save(path, data, revision, autosave)}
+        saved = atomic_save(path, data, revision, autosave)
+        if not autosave:
+            # A whole file from the agent is the agent's: no cell in it is the user's.
+            registry.keep_user_cells(path, {})
+        return {"revision": saved}
 
 
 def inspect(path, page_id=None, match=None, geometry=False, style=False):
@@ -1907,6 +1926,70 @@ def check(path, page_id=None, limit=PROBLEM_LIMIT):
     return {"revision": snapshot["version"], "clean": not any(page["problems"] for page in pages), "pages": pages}
 
 
+def drawn_state(page, cell):
+    """What the editor can change about a cell's place: a node's box and container, a
+    connection's ends, sides and bend points."""
+    def num(value):
+        return round(layout.number(value, 0.0), 1)
+    element = cell.cell
+    if cell.vertex:
+        box = cell.bounds()
+        return ("node", element.get("parent"), box and tuple(round(value, 1) for value in box))
+    if cell.edge:
+        sides = tuple(num(cell.style_value(key)) if cell.style_value(key) is not None else None
+                      for key in ("exitX", "exitY", "entryX", "entryY"))
+        geometry = element.find("mxGeometry")
+        points = () if geometry is None else tuple(
+            (num(item.get("x")), num(item.get("y"))) for item in geometry.findall("Array[@as='points']/mxPoint"))
+        return ("edge", element.get("source"), element.get("target"), sides, points)
+    return None
+
+
+def user_edits(baseline, page_id, page):
+    """Cells of a page that were added, moved or reconnected since the agent last wrote the file.
+    Empty when that is unknown."""
+    if baseline is None:
+        return set()
+    document = baseline
+    if page_id not in document.pages:
+        # A page drawn in the editor: all of it is the user's.
+        return {key for key, cell in page.cells.items() if drawn_state(page, cell) and not page.is_layer(key)}
+    try:
+        before = document.model(page_id)
+    except EditError:
+        return set()
+    changed = set()
+    for key, cell in page.cells.items():
+        state = drawn_state(page, cell)
+        if state is None or page.is_layer(key):
+            continue
+        if key not in before.cells or drawn_state(before, before.cells[key]) != state:
+            changed.add(key)
+    return changed
+
+
+def user_cells(path, xml):
+    """Cells of every page that are the user's: those remembered, and those changed in the editor
+    since the agent's last write. Call before an agent write moves that record on."""
+    found = registry.user_cells(path)
+    baseline = registry.agent_write(path)
+    try:
+        document = Document(xml)
+        baseline = None if baseline is None else Document(baseline)
+    except (EditError, ET.ParseError, ValueError):
+        return found
+    result = {}
+    for key in document.pages:
+        try:
+            page = document.model(key)
+        except EditError:
+            continue
+        cells = (found.get(key, set()) | user_edits(baseline, key, page)) & set(page.cells)
+        if cells:
+            result[key] = cells
+    return result
+
+
 def apply(path, request):
     if (not isinstance(request, dict) or "operations" not in request
             or not set(request) <= {"revision", "page", "operations"}):
@@ -1931,6 +2014,8 @@ def apply(path, request):
             revision = snapshot["version"]
         require_revision(snapshot, revision)
         document = Document(snapshot["xml"])
+        # Cells the user placed or connected in the editor stay theirs until a layout with reset.
+        remembered = user_cells(path, snapshot["xml"])
         edited = {}
         overlapping = {}
         routed = {}
@@ -1940,8 +2025,10 @@ def apply(path, request):
                 name = operation.get("op") if isinstance(operation, dict) else None
                 if name in PAGE_OPERATIONS:
                     result = PAGE_OPERATIONS[name](document, operation)
-                    if name == "remove_page":
+                    if name in ("remove_page", "add_page"):
+                        # A page written anew is the agent's.
                         edited.pop(operation["id"], None)
+                        remembered.pop(operation["id"], None)
                 else:
                     # An operation may name its own page, such as one add_page created in this batch.
                     target = page_id
@@ -1952,9 +2039,13 @@ def apply(path, request):
                         raise EditError("Name the page for cell operations")
                     if target not in edited:
                         edited[target] = document.model(target)
+                        edited[target].user_edits = set(remembered.get(target, set()))
                         overlapping[target] = edited[target].overlaps()
                         routed[target] = set(layout.problems(edited[target]))
                     result = edited[target].apply(operation)
+                    if result is not None and "removed" in result:
+                        # An ID the agent uses again names a new cell, not the user's.
+                        edited[target].user_edits -= set(result["removed"])
             except EditError as error:
                 error.details["operation"] = index
                 raise
@@ -1967,6 +2058,8 @@ def apply(path, request):
             data = ET.tostring(document.root, encoding="utf-8", xml_declaration=True)
             ET.fromstring(data)
             revision = atomic_save(path, data, revision)
+            found = {**remembered, **{key: page.user_edits & set(page.cells) for key, page in edited.items()}}
+            registry.keep_user_cells(path, {key: cells for key, cells in found.items() if key in document.pages})
         result = {"revision": revision, "changes": changes}
         if page_id is not None:
             result["page"] = page_id
@@ -2019,7 +2112,11 @@ def replace_page(path, data, revision, page_id, name=None):
         output = ET.tostring(document.root, encoding="utf-8", xml_declaration=True)
         if hashlib.sha256(output).hexdigest() == revision:
             return {"revision": revision, "page": page_id}
-        return {"revision": atomic_save(path, output, revision), "page": page_id}
+        found = user_cells(path, snapshot["xml"])
+        found.pop(page_id, None)  # The page is the agent's now; the others keep what the user did.
+        saved = atomic_save(path, output, revision)
+        registry.keep_user_cells(path, found)
+        return {"revision": saved, "page": page_id}
 
 
 def page_outline(document):

@@ -39,8 +39,9 @@ RELAY apply design.drawio <<'EOF'
 EOF
 ```
 
-- **Build a page from operations and end the batch with `layout`.** Add the nodes without `placement`, connect them, then `layout` gives every node a position and every arrow a route. This covers architecture, C4, deployment, flow, state, ER and class diagrams. Do not send coordinates for every node, and do not write XML for these.
+- **Build a new page from operations and end that batch with `layout`.** Add the nodes without `placement`, connect them, then `layout` gives every node a position and every arrow a route. This covers architecture, C4, deployment, flow, state, ER and class diagrams. Do not send coordinates for every node, and do not write XML for these.
 - **Use `add_sequence` for sequence diagrams** (see "Notations"). Never write sequence XML by hand.
+- **Add to a page that exists with `placement`, not `layout`.** Put a new node next to the one it belongs with (`below`, `right`, `between`) and connect it; leave the rest of the page as it is.
 - **Edit in place.** Rename, recolour, add, move, connect and remove with operations, also on a page someone else drew. Batch related changes, so the viewer receives one update. Keep IDs stable.
 - **Write XML only for what the operations cannot draw**, and then one page with `replace --page`, never the whole file. Read `reference/xml.md` first.
 - After the first write, change the file only through `apply` and `replace`. They never overwrite what the user did in the editor. Do not write the file directly.
@@ -101,9 +102,10 @@ Messages run top to bottom; `reply: true` draws a dashed return arrow, and a mes
 
 `{"op": "layout"}` arranges the page in layers along the connections, left to right, or top to bottom with `"direction": "down"`. It arranges groups from the inside out, routes each arrow around the nodes and leaves room for labels. Nodes without connections, such as a title or a note, keep their place. `"group": "ID"` arranges one group only.
 
-- Put it last in the batch that builds or extends a page of yours, and use it when the user asks to tidy up.
+- Put it last in the batch that builds a new page, and use it when the user asks to tidy up or rearrange. Do not run it on every request: an addition to a page that exists goes in with `placement`.
+- On a page the user arranged in the editor (moved nodes, reconnected or reshaped arrows), it changes nothing: the reply says `"arranged": "nothing"` and lists the user's cells as `kept`. Place additions there with `placement`. When the user asks to tidy up or rearrange that page, pass `"reset": true`: it arranges the whole page, the user's changes included.
 - Once per batch is enough. Running it again on the same page, or in the other direction, does not clear what the first run left; fix those arrows with `set_edge`.
-- It replaces the positions that were there. On a page the user arranged by hand, or one written as XML, ask first. If `problems` grew, bring the page back with `RELAY restore` (see `reference/continue.md`).
+- It replaces the other positions that were there. On a page the user arranged by hand, or one written as XML, ask first. If `problems` grew, bring the page back with `RELAY restore` (see `reference/continue.md`).
 
 ## Check the layout
 
