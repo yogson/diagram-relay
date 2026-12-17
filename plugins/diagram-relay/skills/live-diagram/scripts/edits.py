@@ -1376,14 +1376,29 @@ def arrange_scope(page, direction, group, kept=frozenset()):
                 links.append((cell.id, source, target, label_width(cell),
                               cell.cell.get("source"), cell.cell.get("target")))
     tops = {key: box for key, box in boxes.items() if outer[key] == key}
-    positions, routes = arrange.arrange(tops, links, direction)
-    if not positions and group is None:
+    # A unit holding anything the user placed stays whole where it is, out of the arrangement.
+    fixed = {outer[key] for key in boxes if key in kept or outer[key] in kept}
+    free = {key: box for key, box in tops.items() if key not in fixed}
+    positions, routes = arrange.arrange(free, [link for link in links if link[1] not in fixed
+                                               and link[2] not in fixed], direction)
+    if positions and fixed:
+        # Clear of the user's boxes: move the arranged part below any of them it would land on.
+        def overlaps(a, b):
+            return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
+        placed = [(x, y, tops[key][2], tops[key][3]) for key, (x, y) in positions.items()]
+        hit = [tops[key] for key in fixed if any(overlaps(box, tops[key]) for box in placed)]
+        if hit:
+            dy = max(box[1] + box[3] for box in hit) + GAP - min(box[1] for box in placed)
+            positions = {key: (x, y + dy) for key, (x, y) in positions.items()}
+            for route in routes.values():
+                route["points"] = [(x, y + dy) for x, y in route["points"]]
+    if not positions and (group is None or not free):
         return 0, 0
     if not positions:
         # Unconnected members of a group are peers: one layer in the order they have now, in
         # columns (or rows) of a few so that a large group does not become one long strip.
         vertical = direction == "right"
-        members = sorted(tops, key=lambda key: (tops[key][1], tops[key][0]) if vertical
+        members = sorted(free, key=lambda key: (tops[key][1], tops[key][0]) if vertical
                          else (tops[key][0], tops[key][1]))
         across = max(tops[key][2 if vertical else 3] for key in members) + arrange.NODE_GAP
         for index, key in enumerate(members):
@@ -1413,17 +1428,20 @@ def arrange_scope(page, direction, group, kept=frozenset()):
         (old_right, old_bottom), (new_right, new_bottom) = [
             (max(box[0] + box[2] for box in found), max(box[1] + box[3] for box in found)) for found in (old, new)]
         for key, (x, y, width, height) in tops.items():
-            if key not in positions:
+            if key in fixed:
+                positions[key] = (x, y)
+            elif key not in positions:
                 positions[key] = (x + (new_right - old_right if x >= old_right else 0),
                                   y + (new_bottom - old_bottom if y >= old_bottom else 0))
     shift_x = shift_y = 0.0
-    if group is not None:
-        shift_x = GROUP_PAD - min(x for x, y in positions.values())
-        shift_y = GROUP_HEADER - min(y for x, y in positions.values())
+    arranged = [position for key, position in positions.items() if key not in fixed]
+    if group is not None and arranged:
+        shift_x = GROUP_PAD - min(x for x, y in arranged)
+        shift_y = GROUP_HEADER - min(y for x, y in arranged)
     moved = 0
     for key, box in boxes.items():
         top = outer[key]
-        if key in kept or top in kept:
+        if top in fixed:
             continue
         x = box[0] + positions[top][0] - tops[top][0] + shift_x
         y = box[1] + positions[top][1] - tops[top][1] + shift_y
@@ -1434,15 +1452,22 @@ def arrange_scope(page, direction, group, kept=frozenset()):
     placed = layout.Layout(page)
     down = direction == "down"
     routed = 0
-    for key, route in routes.items():
+    shifted = {key for key in tops if key not in fixed and page.cells[key].bounds()[:2] != tops[key][:2]}
+    for key, source, target, *_ in links:
         cell = page.cells[key]
         if key in kept:
+            if source in shifted or target in shifted:
+                # The user's arrow keeps its sides; bend points where its ends were would zigzag.
+                routed += set_points(page, cell, [])
             continue
-        if any(unit(cell.cell.get(end)) in kept or cell.cell.get(end) in kept for end in ("source", "target")):
-            # Its node stayed where the user put it, away from the planned route.
+        if source in fixed or target in fixed:
+            # It ends at a node the user placed, away from any planned route: draw.io routes it.
             changed = set_side(cell, "exit", None)
             changed = set_side(cell, "entry", None) or changed
             routed += bool(set_points(page, cell, []) or changed)
+    for key, route in routes.items():
+        cell = page.cells[key]
+        if key in kept:
             continue
         changed = set_side(cell, "exit", route.get("exit"))
         changed = set_side(cell, "entry", route.get("entry")) or changed
@@ -1477,9 +1502,6 @@ def arrange_nodes(page, operation):
     direction = operation.get("direction", "right")
     # The user's own arrangement stays, unless they asked to arrange everything again.
     reset = flag(operation, "reset")
-    kept = set() if reset else set(page.user_edits)
-    if reset:
-        page.user_edits = set()
     if direction not in ("right", "down"):
         raise EditError("direction must be right or down")
     group = None
@@ -1488,12 +1510,19 @@ def arrange_nodes(page, operation):
         if not group.group:
             raise EditError(f"{group.id!r} is not a group", id=group.id)
 
+    if reset:
+        page.user_edits = {key for key in page.user_edits
+                           if group is not None and key in page.cells and group.id not in page.chain(key)}
+    kept = set(page.user_edits)
+
     # Inner groups first: a group has its final size before the nodes around it are placed.
     scopes = sorted((cell for cell in page.cells.values() if cell.group
                      and (group is None or group.id in page.chain(cell.id))),
                     key=lambda cell: len(page.chain(cell.id)), reverse=True)
     moved = routed = 0
     for scope in scopes + ([None] if group is None else []):
+        if scope is not None and scope.id in kept:
+            continue  # A group the user moved or resized keeps its size and its inside.
         nodes, edges = arrange_scope(page, direction, scope, kept)
         moved, routed = moved + nodes, routed + edges
     if group is None and not any(cell.edge for cell in page.cells.values()):
@@ -1838,7 +1867,11 @@ def replace_diagram(path, data, revision, autosave=False):
         if snapshot["version"] == proposed:
             return {"revision": proposed}
         require_revision(snapshot, revision)
-        return {"revision": atomic_save(path, data, revision, autosave)}
+        saved = atomic_save(path, data, revision, autosave)
+        if not autosave:
+            # A whole file from the agent is the agent's: no cell in it is the user's.
+            registry.keep_user_cells(path, {})
+        return {"revision": saved}
 
 
 def inspect(path, page_id=None, match=None, geometry=False, style=False):
@@ -1956,8 +1989,12 @@ def user_edits(baseline, page_id, page):
     Empty when that is unknown."""
     if baseline is None:
         return set()
+    document = baseline
+    if page_id not in document.pages:
+        # A page drawn in the editor: all of it is the user's.
+        return {key for key, cell in page.cells.items() if drawn_state(page, cell) and not page.is_layer(key)}
     try:
-        before = Document(baseline).model(page_id)
+        before = document.model(page_id)
     except EditError:
         return set()
     changed = set()
@@ -1968,6 +2005,28 @@ def user_edits(baseline, page_id, page):
         if key not in before.cells or drawn_state(before, before.cells[key]) != state:
             changed.add(key)
     return changed
+
+
+def user_cells(path, xml):
+    """Cells of every page that are the user's: those remembered, and those changed in the editor
+    since the agent's last write. Call before an agent write moves that record on."""
+    found = registry.user_cells(path)
+    baseline = registry.agent_write(path)
+    try:
+        document = Document(xml)
+        baseline = None if baseline is None else Document(baseline)
+    except (EditError, ET.ParseError, ValueError):
+        return found
+    result = {}
+    for key in document.pages:
+        try:
+            page = document.model(key)
+        except EditError:
+            continue
+        cells = (found.get(key, set()) | user_edits(baseline, key, page)) & set(page.cells)
+        if cells:
+            result[key] = cells
+    return result
 
 
 def apply(path, request):
@@ -1994,10 +2053,8 @@ def apply(path, request):
             revision = snapshot["version"]
         require_revision(snapshot, revision)
         document = Document(snapshot["xml"])
-        # Cells the user placed or connected in the editor stay theirs until a layout with reset:
-        # what changed since the agent's last write, added to what was found before.
-        baseline = registry.agent_write(path)
-        remembered = registry.user_cells(path)
+        # Cells the user placed or connected in the editor stay theirs until a layout with reset.
+        remembered = user_cells(path, snapshot["xml"])
         edited = {}
         overlapping = {}
         routed = {}
@@ -2019,11 +2076,13 @@ def apply(path, request):
                         raise EditError("Name the page for cell operations")
                     if target not in edited:
                         edited[target] = document.model(target)
-                        edited[target].user_edits = (user_edits(baseline, target, edited[target])
-                                                     | remembered.get(target, set())) & set(edited[target].cells)
+                        edited[target].user_edits = set(remembered.get(target, set()))
                         overlapping[target] = edited[target].overlaps()
                         routed[target] = set(layout.problems(edited[target]))
                     result = edited[target].apply(operation)
+                    if result is not None and "removed" in result:
+                        # An ID the agent uses again names a new cell, not the user's.
+                        edited[target].user_edits -= set(result["removed"])
             except EditError as error:
                 error.details["operation"] = index
                 raise
@@ -2037,8 +2096,7 @@ def apply(path, request):
             ET.fromstring(data)
             revision = atomic_save(path, data, revision)
             found = {**remembered, **{key: page.user_edits & set(page.cells) for key, page in edited.items()}}
-            if found != remembered:
-                registry.keep_user_cells(path, found)
+            registry.keep_user_cells(path, {key: cells for key, cells in found.items() if key in document.pages})
         result = {"revision": revision, "changes": changes}
         if page_id is not None:
             result["page"] = page_id
@@ -2091,7 +2149,11 @@ def replace_page(path, data, revision, page_id, name=None):
         output = ET.tostring(document.root, encoding="utf-8", xml_declaration=True)
         if hashlib.sha256(output).hexdigest() == revision:
             return {"revision": revision, "page": page_id}
-        return {"revision": atomic_save(path, output, revision), "page": page_id}
+        found = user_cells(path, snapshot["xml"])
+        found.pop(page_id, None)  # The page is the agent's now; the others keep what the user did.
+        saved = atomic_save(path, output, revision)
+        registry.keep_user_cells(path, found)
+        return {"revision": saved, "page": page_id}
 
 
 def page_outline(document):

@@ -116,6 +116,15 @@ def keep_agent_write(path, data):
             out.write(data)
         os.replace(out.name, directory / "agent-write.xml")
     except OSError:
+        forget_agent_write(path)
+
+
+def forget_agent_write(path):
+    """Without a record of the agent's last write, nothing counts as the user's: safer than a stale
+    record, against which the agent's own later changes would look like the user's."""
+    try:
+        (history_dir(path) / "agent-write.xml").unlink(missing_ok=True)
+    except OSError:
         pass
 
 
@@ -148,7 +157,7 @@ def keep_user_cells(path, cells):
             out.write(data)
         os.replace(out.name, directory / "user-cells.json")
     except OSError:
-        pass
+        forget_agent_write(path)
 
 
 def versions(path):
