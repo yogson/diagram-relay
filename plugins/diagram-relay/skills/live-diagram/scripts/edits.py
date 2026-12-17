@@ -394,7 +394,6 @@ class Page:
             cell = element if element.tag == "mxCell" else element.find("mxCell")
             if cell is not None:
                 self.index(Cell(element, cell))
-        self.initial = set(self.cells)  # Cells the page had before this batch
 
     def index(self, cell):
         if not cell.id or cell.id in self.cells:
@@ -1462,8 +1461,8 @@ def arrange_scope(page, direction, group):
 def arrange_nodes(page, operation):
     """Lay the nodes of a page, or of one group, out in layers along the connections.
 
-    On a page the user arranged in the editor (see `user_edits`), only the nodes this batch added
-    are placed, next to what they connect to; the rest stays as it is unless `reset` is given."""
+    A page the user arranged in the editor (see `user_edits`) is left as it is unless `reset`
+    is given."""
     fields(operation, (), ("direction", "group", "reset"))
     direction = operation.get("direction", "right")
     if direction not in ("right", "down"):
@@ -1474,14 +1473,13 @@ def arrange_nodes(page, operation):
         if not group.group:
             raise EditError(f"{group.id!r} is not a group", id=group.id)
     if flag(operation, "reset"):
-        # Arrange everything again: what lay in the arranged part is no longer the user's.
-        page.user_edits = {key for key in page.user_edits if group is not None and key in page.cells
-                           and not in_scope(page, key, group)}
+        if group is not None:
+            raise EditError("reset arranges the whole page; do not pass group with it")
+        page.user_edits = set()  # Arranged again: nothing on the page is the user's any more.
     else:
-        kept = sorted(key for key in page.user_edits if key in page.cells
-                      and (group is None or in_scope(page, key, group)))
+        kept = sorted(key for key in page.user_edits if key in page.cells)
         if kept:
-            return place_new(page, direction, group, kept)
+            return {"direction": direction, "nodes": 0, "edges": 0, "kept": kept[:20], "arranged": "nothing"}
 
     # Inner groups first: a group has its final size before the nodes around it are placed.
     scopes = sorted((cell for cell in page.cells.values() if cell.group
@@ -1496,61 +1494,6 @@ def arrange_nodes(page, operation):
     if not moved and not routed:
         return None
     result = {"direction": direction, "nodes": moved, "edges": routed}
-    if group is not None:
-        result["id"] = group.id
-    return result
-
-
-def in_scope(page, key, group):
-    """A cell inside a group, or a connection with both ends inside it."""
-    cell = page.cells[key]
-    if group.id in page.chain(key)[1:]:
-        return True
-    return bool(cell.edge) and all(cell.cell.get(end) in page.cells and group.id in page.chain(cell.cell.get(end))[1:]
-                                   for end in ("source", "target"))
-
-
-def place_new(page, direction, group, kept):
-    """Place the nodes this batch added next to the node each connects to, leaving all others."""
-    side = "right" if direction == "right" else "below"
-    new = [key for key, cell in page.cells.items() if cell.vertex and key not in page.initial
-           and (group is None or in_scope(page, key, group))]
-    placed = {key for key in page.cells if key not in new}
-    links = [(cell.cell.get("source"), cell.cell.get("target")) for cell in page.cells.values() if cell.edge]
-    moved = 0
-    waiting = list(new)
-    while waiting:
-        progress = False
-        for key in list(waiting):
-            container = page.cells[key].cell.get("parent")
-            anchors = []
-            for source, target in links:
-                other = target if source == key else source if target == key else None
-                if other is None or other not in placed or other == key:
-                    continue
-                # Next to the neighbour as seen from this node's container: its group or itself.
-                chain = page.chain(other)
-                holder = next((item for item in chain if page.cells.get(item) is not None
-                               and page.cells[item].cell.get("parent") == container), None)
-                if holder is not None and page.cells[holder].vertex:
-                    anchors.append((source == key, holder))
-            if not anchors:
-                continue
-            # A node fed by another goes after it; one that only feeds goes before its target.
-            before, holder = min(anchors)
-            where = side if not before else ("left" if side == "right" else "above")
-            try:
-                if move_node(page, {"id": key, "placement": {where: holder}}) is not None:
-                    moved += 1
-            except EditError:
-                pass
-            placed.add(key)
-            waiting.remove(key)
-            progress = True
-        if not progress:
-            break
-    result = {"direction": direction, "nodes": moved, "edges": 0, "kept": kept[:20],
-              "arranged": "new nodes only"}
     if group is not None:
         result["id"] = group.id
     return result
@@ -2114,10 +2057,9 @@ def apply(path, request):
                 page.save_model()
             data = ET.tostring(document.root, encoding="utf-8", xml_declaration=True)
             ET.fromstring(data)
-            found = {**remembered, **{key: page.user_edits & set(page.cells) for key, page in edited.items()}}
-            # The marks first: a failure between the two writes then keeps the user's cells.
-            registry.keep_user_cells(path, {key: cells for key, cells in found.items() if key in document.pages})
             revision = atomic_save(path, data, revision)
+            found = {**remembered, **{key: page.user_edits & set(page.cells) for key, page in edited.items()}}
+            registry.keep_user_cells(path, {key: cells for key, cells in found.items() if key in document.pages})
         result = {"revision": revision, "changes": changes}
         if page_id is not None:
             result["page"] = page_id
@@ -2172,8 +2114,8 @@ def replace_page(path, data, revision, page_id, name=None):
             return {"revision": revision, "page": page_id}
         found = user_cells(path, snapshot["xml"])
         found.pop(page_id, None)  # The page is the agent's now; the others keep what the user did.
-        registry.keep_user_cells(path, found)
         saved = atomic_save(path, output, revision)
+        registry.keep_user_cells(path, found)
         return {"revision": saved, "page": page_id}
 
 

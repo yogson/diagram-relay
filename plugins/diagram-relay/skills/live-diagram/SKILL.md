@@ -103,7 +103,7 @@ Messages run top to bottom; `reply: true` draws a dashed return arrow, and a mes
 `{"op": "layout"}` arranges the page in layers along the connections, left to right, or top to bottom with `"direction": "down"`. It arranges groups from the inside out, routes each arrow around the nodes and leaves room for labels. Nodes without connections, such as a title or a note, keep their place. `"group": "ID"` arranges one group only.
 
 - Put it last in the batch that builds a new page, and use it when the user asks to tidy up or rearrange. Do not run it on every request: an addition to a page that exists goes in with `placement`.
-- On a page the user arranged in the editor (moved nodes, reconnected or reshaped arrows), it places only the nodes this batch added, next to what they connect to, and changes nothing else. The reply says `"arranged": "new nodes only"` and lists the user's cells as `kept`. Pass `"reset": true` only when the user asks to arrange everything again, their own changes included.
+- On a page the user arranged in the editor (moved nodes, reconnected or reshaped arrows), it changes nothing: the reply says `"arranged": "nothing"` and lists the user's cells as `kept`. Place additions there with `placement`. When the user asks to tidy up or rearrange that page, pass `"reset": true`: it arranges the whole page, the user's changes included.
 - Once per batch is enough. Running it again on the same page, or in the other direction, does not clear what the first run left; fix those arrows with `set_edge`.
 - It replaces the other positions that were there. On a page the user arranged by hand, or one written as XML, ask first. If `problems` grew, bring the page back with `RELAY restore` (see `reference/continue.md`).
 

@@ -125,39 +125,23 @@ class KindTests(unittest.TestCase):
         self.assertEqual(self.boxes("q")["y"][1], 600)
         self.assertEqual(result["changes"][-1]["kept"], ["y"])
 
-    def test_on_a_page_the_user_arranged_layout_places_only_new_nodes(self):
+    def test_on_a_page_the_user_arranged_layout_changes_nothing(self):
         self.build_chain()
-        client = self.boxes()["client"]
 
         def change(cells):
-            cells["auth"].find("mxGeometry").set("x", f"{client[0]:g}")
-            cells["auth"].find("mxGeometry").set("y", f"{client[1] + 200:g}")
-            cells["e2"].set("style", cells["e2"].get("style") + "rounded=0;")
+            cells["auth"].find("mxGeometry").set("y", "600")
             array = ET.SubElement(cells["e2"].find("mxGeometry"), "Array", attrib={"as": "points"})
             ET.SubElement(array, "mxPoint", x="300", y="500")
         self.editor_edit(change)
-        before = self.boxes()
-        e2 = ET.tostring(self.cell("e2"))
-        result = self.ops({"op": "add_node", "id": "db", "label": "DB"},
-                          {"op": "add_node", "id": "cdn", "label": "CDN"},
-                          {"op": "connect", "from": "api", "to": "db"},
-                          {"op": "connect", "from": "cdn", "to": "client"}, {"op": "layout"})
-        self.assertEqual(result["changes"][-1]["arranged"], "new nodes only")
-        self.assertEqual(result["changes"][-1]["kept"], ["auth", "e2"])
-        after = self.boxes()
-        for key, box in before.items():
-            self.assertEqual(after[key], box, key)
+        result = self.ops({"op": "add_node", "id": "db", "label": "DB", "placement": {"right": "api"}},
+                          {"op": "connect", "from": "api", "to": "db"})
+        before, e2 = self.boxes(), ET.tostring(self.cell("e2"))
+        result = self.ops({"op": "layout"})
+        self.assertEqual(result["changes"][-1], {"op": "layout", "direction": "right", "nodes": 0, "edges": 0,
+                                                 "kept": ["auth", "e2"], "arranged": "nothing"})
+        self.assertEqual(self.boxes(), before)
         self.assertEqual(ET.tostring(self.cell("e2")), e2)
-        api, db, cdn = after["api"], after["db"], after["cdn"]
-        self.assertGreater(db[0], api[0] + api[2])  # After the node that feeds it,
-        self.assertLess(cdn[0] + cdn[2], client[0] + 1)  # before the node it feeds.
-        for key, box in after.items():
-            for other, around in after.items():
-                if key < other:
-                    apart = (box[0] >= around[0] + around[2] or around[0] >= box[0] + box[2]
-                             or box[1] >= around[1] + around[3] or around[1] >= box[1] + box[3])
-                    self.assertTrue(apart, (key, other))
-        # With reset the whole page is arranged again and the marks are gone.
+        # reset arranges the whole page again, and nothing is the user's any more.
         result = self.ops({"op": "layout", "reset": True})
         self.assertNotIn("kept", result["changes"][-1])
         self.assertEqual(edits.registry.user_cells(self.file.resolve()), {})
@@ -211,15 +195,22 @@ class KindTests(unittest.TestCase):
         self.assertTrue(zone[0] <= api[0] and api[0] + api[2] <= zone[0] + zone[2]
                         and zone[1] <= api[1] and api[1] + api[3] <= zone[1] + zone[3], (zone, api))
 
-    def test_reset_in_a_group_keeps_the_user_edits_outside_it(self):
+    def test_reset_is_for_the_whole_page_only(self):
         self.build_chain()
-        self.ops({"op": "add_group", "id": "g", "label": "API", "children": ["api"]}, {"op": "layout"})
-        self.editor_edit(lambda cells: (cells["auth"].find("mxGeometry").set("y", "700"),
-                                        cells["api"].find("mxGeometry").set("x", "200")))
-        result = self.ops({"op": "layout", "group": "g", "reset": True})
-        self.assertEqual(result["changes"][-1]["nodes"], 1)
-        self.ops({"op": "layout"})
-        self.assertEqual(self.boxes()["auth"][1], 700)
+        self.ops({"op": "add_group", "id": "g", "label": "API", "children": ["api"]})
+        failed = self.ops({"op": "layout", "group": "g", "reset": True}, code=2)
+        self.assertEqual(failed["error"], "invalid_edit")
+
+    def test_a_failed_batch_keeps_the_user_marks(self):
+        self.build_chain()
+        self.editor_edit(lambda cells: cells["auth"].find("mxGeometry").set("y", "700"))
+        self.ops({"op": "set_label", "id": "api", "label": "REST API"})
+        marks = edits.registry.user_cells(self.file.resolve())
+        self.assertIn("auth", marks["p"])
+        with mock.patch.object(edits, "MAX_BYTES", 10):
+            with self.assertRaises(edits.EditError):
+                edits.apply(self.file.resolve(), {"page": "p", "operations": [{"op": "layout", "reset": True}]})
+        self.assertEqual(edits.registry.user_cells(self.file.resolve()), marks)
 
     def test_a_failed_record_of_the_agent_write_leaves_none(self):
         self.build_chain()
