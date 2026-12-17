@@ -106,6 +106,51 @@ def keep_version(path, revision, data, autosave=False):
         pass
 
 
+def keep_agent_write(path, data):
+    """Remember what the agent last wrote, so later edits made in the editor can be told apart."""
+    try:
+        directory = history_dir(path)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (directory / "path.txt").write_text(str(path), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".agent-", delete=False) as out:
+            out.write(data)
+        os.replace(out.name, directory / "agent-write.xml")
+    except OSError:
+        pass
+
+
+def agent_write(path):
+    """The file as the agent last wrote it, or None when unknown."""
+    try:
+        return (history_dir(path) / "agent-write.xml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def user_cells(path):
+    """Cells the user placed or connected in the editor, by page: layout leaves them be."""
+    try:
+        data = json.loads((history_dir(path) / "user-cells.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {page: {item for item in cells if isinstance(item, str)}
+            for page, cells in data.items() if isinstance(page, str) and isinstance(cells, list)}
+
+
+def keep_user_cells(path, cells):
+    try:
+        directory = history_dir(path)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        data = json.dumps({page: sorted(items) for page, items in cells.items() if items}).encode()
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".user-", delete=False) as out:
+            out.write(data)
+        os.replace(out.name, directory / "user-cells.json")
+    except OSError:
+        pass
+
+
 def versions(path):
     """Kept versions of a file, newest first: (revision, saved in ms, file)."""
     found = []

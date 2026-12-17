@@ -389,6 +389,7 @@ class Page:
             raise EditError("Expected a draw.io graph with a root", "invalid_diagram")
         self.cells = {}
         self.pushed = set()  # Nodes an operation moved aside to make room
+        self.user_edits = set()  # Cells changed in the editor since the agent's last write: layout keeps them
         for element in self.root:
             cell = element if element.tag == "mxCell" else element.find("mxCell")
             if cell is not None:
@@ -1339,9 +1340,12 @@ def detour(unit, cell, port, front, blockers, down):
     return [(y, x) for x, y in points] if down else points
 
 
-def arrange_scope(page, direction, group):
+def arrange_scope(page, direction, group, kept=frozenset()):
     """Arrange the nodes on the drawing layers, or the members of one group. Returns how many
-    nodes moved and how many connections were routed again."""
+    nodes moved and how many connections were routed again.
+
+    Nodes and connections in `kept` were changed in the editor: they keep their place and route,
+    and a connection to a kept node is left for draw.io to route."""
     inside = (lambda parent: parent == group.id) if group else page.is_layer
     boxes = {cell.id: cell.bounds() for cell in page.cells.values()
              if cell.vertex and cell.bounds() is not None and inside(cell.cell.get("parent"))}
@@ -1419,6 +1423,8 @@ def arrange_scope(page, direction, group):
     moved = 0
     for key, box in boxes.items():
         top = outer[key]
+        if key in kept or top in kept:
+            continue
         x = box[0] + positions[top][0] - tops[top][0] + shift_x
         y = box[1] + positions[top][1] - tops[top][1] + shift_y
         if (x, y) != box[:2]:
@@ -1430,6 +1436,14 @@ def arrange_scope(page, direction, group):
     routed = 0
     for key, route in routes.items():
         cell = page.cells[key]
+        if key in kept:
+            continue
+        if any(unit(cell.cell.get(end)) in kept or cell.cell.get(end) in kept for end in ("source", "target")):
+            # Its node stayed where the user put it, away from the planned route.
+            changed = set_side(cell, "exit", None)
+            changed = set_side(cell, "entry", None) or changed
+            routed += bool(set_points(page, cell, []) or changed)
+            continue
         changed = set_side(cell, "exit", route.get("exit"))
         changed = set_side(cell, "entry", route.get("entry")) or changed
         points = [(x + shift_x + base_x, y + shift_y + base_y) for x, y in route["points"]]
@@ -1459,8 +1473,13 @@ def arrange_scope(page, direction, group):
 
 def arrange_nodes(page, operation):
     """Lay the nodes of a page, or of one group, out in layers along the connections."""
-    fields(operation, (), ("direction", "group"))
+    fields(operation, (), ("direction", "group", "reset"))
     direction = operation.get("direction", "right")
+    # The user's own arrangement stays, unless they asked to arrange everything again.
+    reset = flag(operation, "reset")
+    kept = set() if reset else set(page.user_edits)
+    if reset:
+        page.user_edits = set()
     if direction not in ("right", "down"):
         raise EditError("direction must be right or down")
     group = None
@@ -1475,7 +1494,7 @@ def arrange_nodes(page, operation):
                     key=lambda cell: len(page.chain(cell.id)), reverse=True)
     moved = routed = 0
     for scope in scopes + ([None] if group is None else []):
-        nodes, edges = arrange_scope(page, direction, scope)
+        nodes, edges = arrange_scope(page, direction, scope, kept)
         moved, routed = moved + nodes, routed + edges
     if group is None and not any(cell.edge for cell in page.cells.values()):
         raise EditError("Nothing to arrange: this page has no connections")
@@ -1484,6 +1503,9 @@ def arrange_nodes(page, operation):
     result = {"direction": direction, "nodes": moved, "edges": routed}
     if group is not None:
         result["id"] = group.id
+    kept = sorted(kept & set(page.cells))
+    if kept:
+        result["kept"] = kept[:20]
     return result
 
 
@@ -1796,6 +1818,9 @@ def atomic_save(path, data, revision, autosave=False):
         # Keep what this write replaces: a page deleted by accident can then be restored.
         registry.keep_version(path, snapshot["version"], snapshot["xml"].encode("utf-8"), autosave)
         name.replace(path)
+        if not autosave:
+            # What the agent wrote: cells that differ from it later were changed in the editor.
+            registry.keep_agent_write(path, data)
         return hashlib.sha256(data).hexdigest()
     finally:
         if name is not None:
@@ -1907,6 +1932,44 @@ def check(path, page_id=None, limit=PROBLEM_LIMIT):
     return {"revision": snapshot["version"], "clean": not any(page["problems"] for page in pages), "pages": pages}
 
 
+def drawn_state(page, cell):
+    """What the editor can change about a cell's place: a node's box and container, a
+    connection's ends, sides and bend points."""
+    def num(value):
+        return round(layout.number(value, 0.0), 1)
+    element = cell.cell
+    if cell.vertex:
+        box = cell.bounds()
+        return ("node", element.get("parent"), box and tuple(round(value, 1) for value in box))
+    if cell.edge:
+        sides = tuple(num(cell.style_value(key)) if cell.style_value(key) is not None else None
+                      for key in ("exitX", "exitY", "entryX", "entryY"))
+        geometry = element.find("mxGeometry")
+        points = () if geometry is None else tuple(
+            (num(item.get("x")), num(item.get("y"))) for item in geometry.findall("Array[@as='points']/mxPoint"))
+        return ("edge", element.get("source"), element.get("target"), sides, points)
+    return None
+
+
+def user_edits(baseline, page_id, page):
+    """Cells of a page that were added, moved or reconnected since the agent last wrote the file.
+    Empty when that is unknown."""
+    if baseline is None:
+        return set()
+    try:
+        before = Document(baseline).model(page_id)
+    except EditError:
+        return set()
+    changed = set()
+    for key, cell in page.cells.items():
+        state = drawn_state(page, cell)
+        if state is None or page.is_layer(key):
+            continue
+        if key not in before.cells or drawn_state(before, before.cells[key]) != state:
+            changed.add(key)
+    return changed
+
+
 def apply(path, request):
     if (not isinstance(request, dict) or "operations" not in request
             or not set(request) <= {"revision", "page", "operations"}):
@@ -1931,6 +1994,10 @@ def apply(path, request):
             revision = snapshot["version"]
         require_revision(snapshot, revision)
         document = Document(snapshot["xml"])
+        # Cells the user placed or connected in the editor stay theirs until a layout with reset:
+        # what changed since the agent's last write, added to what was found before.
+        baseline = registry.agent_write(path)
+        remembered = registry.user_cells(path)
         edited = {}
         overlapping = {}
         routed = {}
@@ -1952,6 +2019,8 @@ def apply(path, request):
                         raise EditError("Name the page for cell operations")
                     if target not in edited:
                         edited[target] = document.model(target)
+                        edited[target].user_edits = (user_edits(baseline, target, edited[target])
+                                                     | remembered.get(target, set())) & set(edited[target].cells)
                         overlapping[target] = edited[target].overlaps()
                         routed[target] = set(layout.problems(edited[target]))
                     result = edited[target].apply(operation)
@@ -1967,6 +2036,9 @@ def apply(path, request):
             data = ET.tostring(document.root, encoding="utf-8", xml_declaration=True)
             ET.fromstring(data)
             revision = atomic_save(path, data, revision)
+            found = {**remembered, **{key: page.user_edits & set(page.cells) for key, page in edited.items()}}
+            if found != remembered:
+                registry.keep_user_cells(path, found)
         result = {"revision": revision, "changes": changes}
         if page_id is not None:
             result["page"] = page_id

@@ -9,6 +9,8 @@ from unittest import mock
 from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "plugins/diagram-relay/skills/live-diagram/scripts"))
+import edits  # noqa: E402
 EMPTY = ('<mxfile><diagram id="p" name="Page"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
          "</root></mxGraphModel></diagram></mxfile>")
 
@@ -40,6 +42,76 @@ class KindTests(unittest.TestCase):
     def node(self, cell_id):
         found = self.cli("inspect", "--geometry", "--style")
         return next(node for node in found["nodes"] if node["id"] == cell_id)
+
+    def editor_edit(self, change):
+        """Change the file the way the editor's autosave does."""
+        root = ET.parse(self.file).getroot()
+        change({cell.get("id"): cell for cell in root.iter("mxCell")})
+        data = ET.tostring(root, encoding="utf-8")
+        revision = self.cli("inspect")["revision"]
+        edits.replace_diagram(self.file.resolve(), data, revision, autosave=True)
+
+    def build_chain(self):
+        self.ops({"op": "add_node", "id": "client", "label": "Client"},
+                 {"op": "add_node", "id": "lb", "label": "Load Balancer"},
+                 {"op": "add_node", "id": "api", "label": "API"},
+                 {"op": "add_node", "id": "auth", "label": "Auth"},
+                 {"op": "connect", "from": "client", "to": "lb", "id": "e1"},
+                 {"op": "connect", "from": "lb", "to": "api", "id": "e2"},
+                 {"op": "connect", "from": "lb", "to": "auth", "id": "e3"},
+                 {"op": "layout"})
+
+    def test_layout_keeps_what_the_user_moved_and_reconnected_in_the_editor(self):
+        self.build_chain()
+
+        def change(cells):
+            cells["auth"].find("mxGeometry").set("x", "40")
+            cells["auth"].find("mxGeometry").set("y", "400")
+            style = "".join(part + ";" for part in cells["e3"].get("style").split(";")
+                            if part and not part.startswith(("exit", "entry")))
+            cells["e3"].set("style", style + "exitX=0.5;exitY=1;entryX=0;entryY=0.5;")
+        self.editor_edit(change)
+        result = self.ops({"op": "add_node", "id": "db", "label": "DB"},
+                          {"op": "connect", "from": "api", "to": "db", "id": "e4"},
+                          {"op": "layout"})
+        self.assertEqual(result["changes"][-1]["kept"], ["auth", "e3"])
+        self.assertEqual(self.node("auth")["bounds"][:2], [40, 400])
+        style = self.cell("e3").get("style")
+        self.assertIn("exitX=0.5;exitY=1;entryX=0;entryY=0.5;", style)
+        # The rest is arranged as before: the new node lands after the API.
+        self.assertGreater(self.node("db")["bounds"][0], self.node("api")["bounds"][0])
+        # The next turn keeps them too, though the agent has written the file since.
+        result = self.ops({"op": "set_label", "id": "api", "label": "REST API"}, {"op": "layout"})
+        self.assertEqual(self.node("auth")["bounds"][:2], [40, 400])
+        self.assertIn("exitX=0.5;exitY=1;entryX=0;entryY=0.5;", self.cell("e3").get("style"))
+
+    def test_a_connection_to_a_kept_node_is_left_to_draw_io(self):
+        self.build_chain()
+        self.editor_edit(lambda cells: cells["auth"].find("mxGeometry").set("y", "500"))
+        self.ops({"op": "add_node", "id": "db", "label": "DB"},
+                 {"op": "connect", "from": "api", "to": "db"}, {"op": "layout"})
+        e3 = self.cell("e3")
+        self.assertNotIn("exitX", e3.get("style"))
+        self.assertNotIn("entryX", e3.get("style"))
+        self.assertIsNone(e3.find("mxGeometry/Array"))
+
+    def test_layout_reset_arranges_the_user_edits_too(self):
+        self.build_chain()
+        placed = self.node("auth")["bounds"][:2]
+        self.editor_edit(lambda cells: cells["auth"].find("mxGeometry").set("x", "900"))
+        result = self.ops({"op": "layout", "reset": True})
+        self.assertNotIn("kept", result["changes"][-1])
+        self.assertEqual(self.node("auth")["bounds"][:2], placed)
+        # After a reset the agent arranges it again, until the user moves it next.
+        self.ops({"op": "move_node", "id": "auth", "placement": {"x": 900, "y": 900}}, {"op": "layout"})
+        self.assertEqual(self.node("auth")["bounds"][:2], placed)
+
+    def test_agent_moves_are_not_mistaken_for_user_edits(self):
+        self.build_chain()
+        self.ops({"op": "move_node", "id": "auth", "placement": {"x": 700, "y": 700}})
+        result = self.ops({"op": "layout"})
+        self.assertNotIn("kept", result["changes"][-1] if result["changes"] else {})
+        self.assertNotEqual(self.node("auth")["bounds"][:2], [700, 700])
 
     def test_c4_elements_say_what_they_are(self):
         self.ops({"op": "add_node", "id": "user", "kind": "person", "label": "Customer", "description": "Buys books"},
