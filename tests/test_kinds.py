@@ -85,16 +85,6 @@ class KindTests(unittest.TestCase):
         self.assertEqual(self.node("auth")["bounds"][:2], [40, 400])
         self.assertIn("exitX=0.5;exitY=1;entryX=0;entryY=0.5;", self.cell("e3").get("style"))
 
-    def test_a_connection_to_a_kept_node_is_left_to_draw_io(self):
-        self.build_chain()
-        self.editor_edit(lambda cells: cells["auth"].find("mxGeometry").set("y", "500"))
-        self.ops({"op": "add_node", "id": "db", "label": "DB"},
-                 {"op": "connect", "from": "api", "to": "db"}, {"op": "layout"})
-        e3 = self.cell("e3")
-        self.assertNotIn("exitX", e3.get("style"))
-        self.assertNotIn("entryX", e3.get("style"))
-        self.assertIsNone(e3.find("mxGeometry/Array"))
-
     def test_layout_reset_arranges_the_user_edits_too(self):
         self.build_chain()
         placed = self.node("auth")["bounds"][:2]
@@ -133,36 +123,63 @@ class KindTests(unittest.TestCase):
         self.ops({"op": "set_label", "id": "api", "label": "REST API"})  # On page p only.
         result = self.cli("apply", data={"page": "q", "operations": [{"op": "layout"}]})
         self.assertEqual(self.boxes("q")["y"][1], 600)
-        self.assertEqual(result["changes"], [])
+        self.assertEqual(result["changes"][-1]["kept"], ["y"])
 
-    def test_arranged_nodes_keep_clear_of_a_kept_node(self):
+    def test_on_a_page_the_user_arranged_layout_places_only_new_nodes(self):
         self.build_chain()
         client = self.boxes()["client"]
-        self.editor_edit(lambda cells: (cells["auth"].find("mxGeometry").set("x", f"{client[0]:g}"),
-                                        cells["auth"].find("mxGeometry").set("y", f"{client[1]:g}")))
-        self.ops({"op": "layout"})
-        boxes = self.boxes()
-        auth = boxes.pop("auth")
-        self.assertEqual(auth[:2], client[:2])
-        for key, box in boxes.items():
-            apart = (box[0] >= auth[0] + auth[2] or auth[0] >= box[0] + box[2]
-                     or box[1] >= auth[1] + auth[3] or auth[1] >= box[1] + box[3])
-            self.assertTrue(apart, (key, box, auth))
-
-    def test_a_kept_arrow_whose_ends_move_drops_its_bend_points(self):
-        self.build_chain()
 
         def change(cells):
-            cells["e2"].set("style", cells["e2"].get("style") + "exitX=1;exitY=0.25;")
-            geometry = cells["e2"].find("mxGeometry")
-            array = ET.SubElement(geometry, "Array", attrib={"as": "points"})
+            cells["auth"].find("mxGeometry").set("x", f"{client[0]:g}")
+            cells["auth"].find("mxGeometry").set("y", f"{client[1] + 200:g}")
+            cells["e2"].set("style", cells["e2"].get("style") + "rounded=0;")
+            array = ET.SubElement(cells["e2"].find("mxGeometry"), "Array", attrib={"as": "points"})
             ET.SubElement(array, "mxPoint", x="300", y="500")
         self.editor_edit(change)
-        self.ops({"op": "add_node", "id": "cdn", "label": "CDN"},
-                 {"op": "connect", "from": "cdn", "to": "client"}, {"op": "layout"})
-        e2 = self.cell("e2")
-        self.assertIsNone(e2.find("mxGeometry/Array"))
-        self.assertIn("exitX=1;exitY=0.25;", e2.get("style"))
+        before = self.boxes()
+        e2 = ET.tostring(self.cell("e2"))
+        result = self.ops({"op": "add_node", "id": "db", "label": "DB"},
+                          {"op": "add_node", "id": "cdn", "label": "CDN"},
+                          {"op": "connect", "from": "api", "to": "db"},
+                          {"op": "connect", "from": "cdn", "to": "client"}, {"op": "layout"})
+        self.assertEqual(result["changes"][-1]["arranged"], "new nodes only")
+        self.assertEqual(result["changes"][-1]["kept"], ["auth", "e2"])
+        after = self.boxes()
+        for key, box in before.items():
+            self.assertEqual(after[key], box, key)
+        self.assertEqual(ET.tostring(self.cell("e2")), e2)
+        api, db, cdn = after["api"], after["db"], after["cdn"]
+        self.assertGreater(db[0], api[0] + api[2])  # After the node that feeds it,
+        self.assertLess(cdn[0] + cdn[2], client[0] + 1)  # before the node it feeds.
+        for key, box in after.items():
+            for other, around in after.items():
+                if key < other:
+                    apart = (box[0] >= around[0] + around[2] or around[0] >= box[0] + box[2]
+                             or box[1] >= around[1] + around[3] or around[1] >= box[1] + box[3])
+                    self.assertTrue(apart, (key, other))
+        # With reset the whole page is arranged again and the marks are gone.
+        result = self.ops({"op": "layout", "reset": True})
+        self.assertNotIn("kept", result["changes"][-1])
+        self.assertEqual(edits.registry.user_cells(self.file.resolve()), {})
+
+    def test_a_page_removed_and_added_again_starts_over(self):
+        self.build_chain()
+        self.ops({"op": "add_page", "id": "q", "name": "Q"}, {"op": "add_node", "id": "x", "label": "X", "page": "q"})
+        self.editor_edit(lambda cells: cells["x"].find("mxGeometry").set("y", "600"))
+        self.ops({"op": "set_label", "id": "api", "label": "REST API"})
+        self.assertIn("x", edits.registry.user_cells(self.file.resolve()).get("q", set()))
+        revision = self.cli("inspect")["revision"]
+        self.cli("apply", data={"revision": revision, "operations": [
+            {"op": "remove_page", "id": "q"}, {"op": "add_page", "id": "q", "name": "Q"},
+            {"op": "add_node", "id": "x", "label": "X", "page": "q"}]})
+        self.assertNotIn("q", edits.registry.user_cells(self.file.resolve()))
+
+    def test_without_the_agent_record_no_marks_are_used(self):
+        self.build_chain()
+        self.editor_edit(lambda cells: cells["auth"].find("mxGeometry").set("y", "700"))
+        self.ops({"op": "set_label", "id": "api", "label": "REST API"})
+        edits.registry.forget_agent_write(self.file.resolve())
+        self.assertEqual(edits.registry.user_cells(self.file.resolve()), {})
 
     def test_a_group_the_user_resized_keeps_its_size(self):
         self.build_chain()

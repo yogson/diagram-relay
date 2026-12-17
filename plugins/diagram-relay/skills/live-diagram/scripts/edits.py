@@ -394,6 +394,7 @@ class Page:
             cell = element if element.tag == "mxCell" else element.find("mxCell")
             if cell is not None:
                 self.index(Cell(element, cell))
+        self.initial = set(self.cells)  # Cells the page had before this batch
 
     def index(self, cell):
         if not cell.id or cell.id in self.cells:
@@ -1340,12 +1341,9 @@ def detour(unit, cell, port, front, blockers, down):
     return [(y, x) for x, y in points] if down else points
 
 
-def arrange_scope(page, direction, group, kept=frozenset()):
+def arrange_scope(page, direction, group):
     """Arrange the nodes on the drawing layers, or the members of one group. Returns how many
-    nodes moved and how many connections were routed again.
-
-    Nodes and connections in `kept` were changed in the editor: they keep their place and route,
-    and a connection to a kept node is left for draw.io to route."""
+    nodes moved and how many connections were routed again."""
     inside = (lambda parent: parent == group.id) if group else page.is_layer
     boxes = {cell.id: cell.bounds() for cell in page.cells.values()
              if cell.vertex and cell.bounds() is not None and inside(cell.cell.get("parent"))}
@@ -1376,29 +1374,14 @@ def arrange_scope(page, direction, group, kept=frozenset()):
                 links.append((cell.id, source, target, label_width(cell),
                               cell.cell.get("source"), cell.cell.get("target")))
     tops = {key: box for key, box in boxes.items() if outer[key] == key}
-    # A unit holding anything the user placed stays whole where it is, out of the arrangement.
-    fixed = {outer[key] for key in boxes if key in kept or outer[key] in kept}
-    free = {key: box for key, box in tops.items() if key not in fixed}
-    positions, routes = arrange.arrange(free, [link for link in links if link[1] not in fixed
-                                               and link[2] not in fixed], direction)
-    if positions and fixed:
-        # Clear of the user's boxes: move the arranged part below any of them it would land on.
-        def overlaps(a, b):
-            return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
-        placed = [(x, y, tops[key][2], tops[key][3]) for key, (x, y) in positions.items()]
-        hit = [tops[key] for key in fixed if any(overlaps(box, tops[key]) for box in placed)]
-        if hit:
-            dy = max(box[1] + box[3] for box in hit) + GAP - min(box[1] for box in placed)
-            positions = {key: (x, y + dy) for key, (x, y) in positions.items()}
-            for route in routes.values():
-                route["points"] = [(x, y + dy) for x, y in route["points"]]
-    if not positions and (group is None or not free):
+    positions, routes = arrange.arrange(tops, links, direction)
+    if not positions and group is None:
         return 0, 0
     if not positions:
         # Unconnected members of a group are peers: one layer in the order they have now, in
         # columns (or rows) of a few so that a large group does not become one long strip.
         vertical = direction == "right"
-        members = sorted(free, key=lambda key: (tops[key][1], tops[key][0]) if vertical
+        members = sorted(tops, key=lambda key: (tops[key][1], tops[key][0]) if vertical
                          else (tops[key][0], tops[key][1]))
         across = max(tops[key][2 if vertical else 3] for key in members) + arrange.NODE_GAP
         for index, key in enumerate(members):
@@ -1428,21 +1411,16 @@ def arrange_scope(page, direction, group, kept=frozenset()):
         (old_right, old_bottom), (new_right, new_bottom) = [
             (max(box[0] + box[2] for box in found), max(box[1] + box[3] for box in found)) for found in (old, new)]
         for key, (x, y, width, height) in tops.items():
-            if key in fixed:
-                positions[key] = (x, y)
-            elif key not in positions:
+            if key not in positions:
                 positions[key] = (x + (new_right - old_right if x >= old_right else 0),
                                   y + (new_bottom - old_bottom if y >= old_bottom else 0))
     shift_x = shift_y = 0.0
-    arranged = [position for key, position in positions.items() if key not in fixed]
-    if group is not None and arranged:
-        shift_x = GROUP_PAD - min(x for x, y in arranged)
-        shift_y = GROUP_HEADER - min(y for x, y in arranged)
+    if group is not None:
+        shift_x = GROUP_PAD - min(x for x, y in positions.values())
+        shift_y = GROUP_HEADER - min(y for x, y in positions.values())
     moved = 0
     for key, box in boxes.items():
         top = outer[key]
-        if top in fixed:
-            continue
         x = box[0] + positions[top][0] - tops[top][0] + shift_x
         y = box[1] + positions[top][1] - tops[top][1] + shift_y
         if (x, y) != box[:2]:
@@ -1452,23 +1430,8 @@ def arrange_scope(page, direction, group, kept=frozenset()):
     placed = layout.Layout(page)
     down = direction == "down"
     routed = 0
-    shifted = {key for key in tops if key not in fixed and page.cells[key].bounds()[:2] != tops[key][:2]}
-    for key, source, target, *_ in links:
-        cell = page.cells[key]
-        if key in kept:
-            if source in shifted or target in shifted:
-                # The user's arrow keeps its sides; bend points where its ends were would zigzag.
-                routed += set_points(page, cell, [])
-            continue
-        if source in fixed or target in fixed:
-            # It ends at a node the user placed, away from any planned route: draw.io routes it.
-            changed = set_side(cell, "exit", None)
-            changed = set_side(cell, "entry", None) or changed
-            routed += bool(set_points(page, cell, []) or changed)
     for key, route in routes.items():
         cell = page.cells[key]
-        if key in kept:
-            continue
         changed = set_side(cell, "exit", route.get("exit"))
         changed = set_side(cell, "entry", route.get("entry")) or changed
         points = [(x + shift_x + base_x, y + shift_y + base_y) for x, y in route["points"]]
@@ -1497,11 +1460,12 @@ def arrange_scope(page, direction, group, kept=frozenset()):
 
 
 def arrange_nodes(page, operation):
-    """Lay the nodes of a page, or of one group, out in layers along the connections."""
+    """Lay the nodes of a page, or of one group, out in layers along the connections.
+
+    On a page the user arranged in the editor (see `user_edits`), only the nodes this batch added
+    are placed, next to what they connect to; the rest stays as it is unless `reset` is given."""
     fields(operation, (), ("direction", "group", "reset"))
     direction = operation.get("direction", "right")
-    # The user's own arrangement stays, unless they asked to arrange everything again.
-    reset = flag(operation, "reset")
     if direction not in ("right", "down"):
         raise EditError("direction must be right or down")
     group = None
@@ -1509,11 +1473,15 @@ def arrange_nodes(page, operation):
         group = page.vertex(string(operation["group"], "group"))
         if not group.group:
             raise EditError(f"{group.id!r} is not a group", id=group.id)
-
-    if reset:
-        page.user_edits = {key for key in page.user_edits
-                           if group is not None and key in page.cells and group.id not in page.chain(key)}
-    kept = set(page.user_edits)
+    if flag(operation, "reset"):
+        # Arrange everything again: what lay in the arranged part is no longer the user's.
+        page.user_edits = {key for key in page.user_edits if group is not None and key in page.cells
+                           and not in_scope(page, key, group)}
+    else:
+        kept = sorted(key for key in page.user_edits if key in page.cells
+                      and (group is None or in_scope(page, key, group)))
+        if kept:
+            return place_new(page, direction, group, kept)
 
     # Inner groups first: a group has its final size before the nodes around it are placed.
     scopes = sorted((cell for cell in page.cells.values() if cell.group
@@ -1521,9 +1489,7 @@ def arrange_nodes(page, operation):
                     key=lambda cell: len(page.chain(cell.id)), reverse=True)
     moved = routed = 0
     for scope in scopes + ([None] if group is None else []):
-        if scope is not None and scope.id in kept:
-            continue  # A group the user moved or resized keeps its size and its inside.
-        nodes, edges = arrange_scope(page, direction, scope, kept)
+        nodes, edges = arrange_scope(page, direction, scope)
         moved, routed = moved + nodes, routed + edges
     if group is None and not any(cell.edge for cell in page.cells.values()):
         raise EditError("Nothing to arrange: this page has no connections")
@@ -1532,9 +1498,61 @@ def arrange_nodes(page, operation):
     result = {"direction": direction, "nodes": moved, "edges": routed}
     if group is not None:
         result["id"] = group.id
-    kept = sorted(kept & set(page.cells))
-    if kept:
-        result["kept"] = kept[:20]
+    return result
+
+
+def in_scope(page, key, group):
+    """A cell inside a group, or a connection with both ends inside it."""
+    cell = page.cells[key]
+    if group.id in page.chain(key)[1:]:
+        return True
+    return bool(cell.edge) and all(cell.cell.get(end) in page.cells and group.id in page.chain(cell.cell.get(end))[1:]
+                                   for end in ("source", "target"))
+
+
+def place_new(page, direction, group, kept):
+    """Place the nodes this batch added next to the node each connects to, leaving all others."""
+    side = "right" if direction == "right" else "below"
+    new = [key for key, cell in page.cells.items() if cell.vertex and key not in page.initial
+           and (group is None or in_scope(page, key, group))]
+    placed = {key for key in page.cells if key not in new}
+    links = [(cell.cell.get("source"), cell.cell.get("target")) for cell in page.cells.values() if cell.edge]
+    moved = 0
+    waiting = list(new)
+    while waiting:
+        progress = False
+        for key in list(waiting):
+            container = page.cells[key].cell.get("parent")
+            anchors = []
+            for source, target in links:
+                other = target if source == key else source if target == key else None
+                if other is None or other not in placed or other == key:
+                    continue
+                # Next to the neighbour as seen from this node's container: its group or itself.
+                chain = page.chain(other)
+                holder = next((item for item in chain if page.cells.get(item) is not None
+                               and page.cells[item].cell.get("parent") == container), None)
+                if holder is not None and page.cells[holder].vertex:
+                    anchors.append((source == key, holder))
+            if not anchors:
+                continue
+            # A node fed by another goes after it; one that only feeds goes before its target.
+            before, holder = min(anchors)
+            where = side if not before else ("left" if side == "right" else "above")
+            try:
+                if move_node(page, {"id": key, "placement": {where: holder}}) is not None:
+                    moved += 1
+            except EditError:
+                pass
+            placed.add(key)
+            waiting.remove(key)
+            progress = True
+        if not progress:
+            break
+    result = {"direction": direction, "nodes": moved, "edges": 0, "kept": kept[:20],
+              "arranged": "new nodes only"}
+    if group is not None:
+        result["id"] = group.id
     return result
 
 
@@ -2064,8 +2082,10 @@ def apply(path, request):
                 name = operation.get("op") if isinstance(operation, dict) else None
                 if name in PAGE_OPERATIONS:
                     result = PAGE_OPERATIONS[name](document, operation)
-                    if name == "remove_page":
+                    if name in ("remove_page", "add_page"):
+                        # A page written anew is the agent's.
                         edited.pop(operation["id"], None)
+                        remembered.pop(operation["id"], None)
                 else:
                     # An operation may name its own page, such as one add_page created in this batch.
                     target = page_id
@@ -2094,9 +2114,10 @@ def apply(path, request):
                 page.save_model()
             data = ET.tostring(document.root, encoding="utf-8", xml_declaration=True)
             ET.fromstring(data)
-            revision = atomic_save(path, data, revision)
             found = {**remembered, **{key: page.user_edits & set(page.cells) for key, page in edited.items()}}
+            # The marks first: a failure between the two writes then keeps the user's cells.
             registry.keep_user_cells(path, {key: cells for key, cells in found.items() if key in document.pages})
+            revision = atomic_save(path, data, revision)
         result = {"revision": revision, "changes": changes}
         if page_id is not None:
             result["page"] = page_id
@@ -2151,8 +2172,8 @@ def replace_page(path, data, revision, page_id, name=None):
             return {"revision": revision, "page": page_id}
         found = user_cells(path, snapshot["xml"])
         found.pop(page_id, None)  # The page is the agent's now; the others keep what the user did.
-        saved = atomic_save(path, output, revision)
         registry.keep_user_cells(path, found)
+        saved = atomic_save(path, output, revision)
         return {"revision": saved, "page": page_id}
 
 

@@ -122,10 +122,11 @@ def keep_agent_write(path, data):
 def forget_agent_write(path):
     """Without a record of the agent's last write, nothing counts as the user's: safer than a stale
     record, against which the agent's own later changes would look like the user's."""
-    try:
-        (history_dir(path) / "agent-write.xml").unlink(missing_ok=True)
-    except OSError:
-        pass
+    for name in ("agent-write.xml", "user-cells.json"):
+        try:
+            (history_dir(path) / name).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def agent_write(path):
