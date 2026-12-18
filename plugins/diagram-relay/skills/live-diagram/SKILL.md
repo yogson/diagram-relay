@@ -63,6 +63,7 @@ EOF
 | `remove` | `id`; `cascade: true` also removes its connections and nested nodes |
 | `layout` | optional `direction` (`right`, `down`), `group` |
 | `add_sequence` | `id`, `participants`, `messages`; optional `title`, `placement` |
+| `edit_sequence` | `id` and `messages`, `participants` or both; optional `after` or `before`. Adds to a sequence |
 | `add_page`, `rename_page`, `remove_page` | `id`; `name` |
 
 - **Kinds:** `client`, `service`, `database`, `cache`, `queue`, `group`; C4 `person`, `system`, `external`, `container`, `component`; flow `process`, `decision`, `terminator`; state `state`, `initial`, `final`; `note`, `text`, `title`. `like` names an existing node whose look and size the new one takes: use it for a peer on a page with its own styles.
@@ -93,10 +94,18 @@ EOF
                "messages": [{"from": "auth", "to": "client", "label": "tokens", "reply": true}],
                "else": [{"label": "wrong password",
                          "messages": [{"from": "auth", "to": "client", "label": "401", "reply": true}]}]},
-              {"divider": "Later"}, {"note": "Tokens last 5 minutes"}]}
+              {"divider": "Later"}, {"note": "Tokens last 5 minutes", "over": "auth"}]}
 ```
 
-Messages run top to bottom; `reply: true` draws a dashed return arrow, and a message to the same participant a loop. `divider` is a titled band, `note` a line of italic text. A fragment stands in place of a message and boxes its own `messages`: `alt`, `opt`, `loop`, `par`, `break` or `critical`, with `label` as the guard. `else` holds further sections for `alt` and `par`; one without `label` shows `[else]`. Fragments nest up to 3 deep. Use them for conditions, error branches and repeats, not dividers. To change a sequence, `remove` its frame with `cascade: true` and add it again in the same batch, passing the revision. Put several on one page with `"placement": {"below": "previous-frame-id"}`.
+Messages run top to bottom; `reply: true` draws a dashed return arrow, and a message to the same participant a loop. `divider` is a titled band. `note` with `over`, one participant or a list, is a note box on those lifelines; without `over` it is a line of text. A fragment stands in place of a message and boxes its own `messages`: `alt`, `opt`, `loop`, `par`, `break` or `critical`, with `label` as the guard. `else` holds the further sections of an `alt` and the further branches of a `par`, each with its own `label`. Fragments nest up to 3 deep. Use them for conditions, error branches and repeats, not dividers. Put several sequences on one page with `"placement": {"below": "previous-frame-id"}`.
+
+**Change a sequence in place; never remove and rebuild it or its steps.** `inspect --summary` lists the steps from top to bottom with their IDs: `auth --> client: tokens [login.msg-4]`, where `-->` is a reply. Name a step by that ID; a participant also goes by its short name, `auth`.
+
+- **Add:** `{"op": "edit_sequence", "id": "login", "after": "login.msg-4", "messages": [...]}` puts rows, written as above, `after` or `before` a step, or at the end. `"participants": [{"id": "cache", "label": "Cache", "after": "auth"}]` adds a lifeline.
+- **Wrap or move:** among those `messages`, `{"move": "login.msg-2"}` stands for a step that is there, and `{"move": ["login.msg-2", "login.msg-5"]}` for the steps from the first through the last. A fragment with `move` rows in its `messages` wraps them where they stand.
+- **Add a branch:** the row `{"else": "locked out", "messages": [...]}`, placed `after` an `alt` or `par`, adds a section to it.
+- **Remove:** `remove` a step, a participant (`cascade` takes its messages) or a fragment (its rows stay; `cascade` takes them too).
+- **Change:** `set_label` renames a step, a participant, a guard or the title; `set_edge` sets `from`, `to` or `dashed` (a reply) of a message.
 
 ## Arrange a page
 
