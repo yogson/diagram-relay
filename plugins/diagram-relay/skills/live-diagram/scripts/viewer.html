@@ -67,6 +67,16 @@
   let latency = ""
   let watchdog
   let draft = null
+  // Whether the draft is an edit the user made to the file as the tab showed it. Otherwise it is what
+  // the editor said after a load or a merge: the file in draw.io's own words, which may differ from
+  // a file written by hand, and at most an edit made at that moment. Such a draft gives way to a
+  // newer file instead of reporting a conflict: the editor merges that file, keeping what it holds,
+  // and says again how it differs.
+  let own = false
+  // The editor last said the same as the file, so what it says next that differs is the user's edit.
+  let settled = false
+  // A draft gave way to a newer file. If merging that file makes the editor say nothing, ask it.
+  let gaveWay = false
   let saving = false
   let saveError = null
   let saveTimer
@@ -136,13 +146,31 @@
     const top = doc.documentElement
     const elements = top.tagName === "mxfile"
       ? [...top.children].filter(element => element.tagName === "diagram") : [top]
-    const node = element => [
-      element.tagName,
-      [...element.attributes]
-        .map(({name, value}) => [name, /^-?\d+(\.\d+)?$/.test(value) ? String(Number(value)) : value])
-        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
-      [...element.children].map(node)
-    ]
+    // draw.io leaves out an attribute that has its default value, writes numbers its own way and
+    // puts the parts of a geometry in its own order. A file written by hand may differ in all three.
+    const defaults = {
+      mxCell: {vertex: "0", edge: "0", connectable: "1", visible: "1", collapsed: "0"},
+      mxGeometry: {x: "0", y: "0", width: "0", height: "0", relative: "0"},
+      mxRectangle: {x: "0", y: "0", width: "0", height: "0"},
+      mxPoint: {x: "0", y: "0"}
+    }
+    const numeric = /^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i
+    const order = (a, b) => a < b ? -1 : a > b ? 1 : 0
+    const role = element => element.getAttribute("as") || ""
+    const node = element => {
+      const tag = element.tagName
+      const measured = tag === "mxGeometry" || tag === "mxPoint" || tag === "mxRectangle"
+      const parts = [...element.children]
+      if (tag === "mxGeometry") parts.sort((a, b) => order(role(a), role(b)))
+      return [
+        tag,
+        [...element.attributes]
+          .map(({name, value}) => [name, measured && numeric.test(value) ? String(Number(value)) : value])
+          .filter(([name, value]) => defaults[tag]?.[name] !== value)
+          .sort(([a], [b]) => order(a, b)),
+        parts.map(node)
+      ]
+    }
     // draw.io writes each cell after its parent, so a group is followed by its nodes. A file may
     // list them elsewhere, for example a node added to a group later. Only the order among the
     // children of one parent means something (what is drawn on top), so compare in draw.io's order.
@@ -277,8 +305,11 @@
     // An edit made while a merge was in flight arrives as an autosave we could not apply yet.
     const xml = deferred
     deferred = null
-    if (xml !== null && merged && !samePages(xml, merged.xml)) {
+    if (xml === null || !merged) return
+    if (samePages(xml, merged.xml)) settled = true
+    else {
       draft = xml
+      own = false
       scheduleSave()
     }
   }
@@ -325,8 +356,13 @@
       })
       if (response.status === 409) {
         delay = 250
-      } else if (response.status === 412) {
+      } else if (response.status === 412 && own) {
         saveError = "conflict"
+      } else if (response.status === 412) {
+        // Not an edit the user made to the file as shown, so the newer file comes first. The editor
+        // still holds what the draft held; after the merge it says again how it differs from the file.
+        draft = null
+        gaveWay = true
       } else if (response.status === 500) {
         // The relay is fine but could not write the file: permissions, a full disk or a lock.
         saveError = "write"
@@ -341,7 +377,10 @@
         if (latest?.version === base || latest?.version === revision) latest = null
         shown = revision
         shownXml = xml
-        if (draft === xml) draft = null
+        if (draft === xml) {
+          draft = null
+          settled = true
+        }
       }
     } catch {
       // The relay dropped the request or is gone. A relay that comes back on this port picks the draft up.
@@ -362,6 +401,8 @@
     shadowXml = null
     verify = null
     verifyEdit = null
+    settled = false
+    gaveWay = false
     latency = ""
     clearTimeout(watchdog)
     watchdog = setTimeout(fail, 30000)
@@ -389,18 +430,22 @@
       shadowXml = null
       verify = null
       verifyEdit = null
+      settled = false
+      gaveWay = false
       update()
     } else if (verify && (message.event === "export" || message.error)) {
       clearTimeout(watchdog)
-      const {merged, target} = verify
+      const {merged, target, reload} = verify
       const edit = verifyEdit
       verify = null
       verifyEdit = null
-      const xml = typeof message.xml === "string" ? message.xml : null
-      // Accept the merge when the result cannot be checked: an error, no XML, or compressed pages.
-      // A user edit made meanwhile also wins over a reload, which would throw it away.
-      if (edit !== null || xml === null || compressed(xml) || samePages(xml, merged.xml)) {
-        if (edit !== null && !samePages(edit, merged.xml)) deferred = edit
+      // The result cannot be checked after an error, without XML or with compressed pages.
+      const xml = typeof message.xml === "string" && !compressed(message.xml) ? message.xml : null
+      // A user edit made meanwhile wins over a reload, which would throw it away.
+      if (!reload || edit !== null || xml === null || samePages(xml, merged.xml)) {
+        // Go by the last thing the editor said: an edit made meanwhile, otherwise this answer.
+        if (edit !== null) deferred = edit
+        else if (xml !== null) deferred = xml
         keepDeferred(merged)
         if (target && !draft) showPage(target)
         update()
@@ -422,9 +467,14 @@
         // Switching pages or scrolling also autosaves. Nothing changed, so keep the file as it is,
         // and merge a revision that waited for the draft.
         draft = null
+        settled = true
         clearTimeout(saveTimer)
         update()
       } else {
+        // No merge runs while a draft waits, so what changes the draft is the user's too.
+        if (!draft) own = settled
+        else if (!own) own = !samePages(message.xml, draft)
+        settled = false
         draft = message.xml
         scheduleSave()
       }
@@ -447,9 +497,14 @@
       shadowXml = merged.xml
       pending = null
       pageHint.hidden = true
-      if (merged.stale) {
+      const ask = gaveWay && deferred === null
+      gaveWay = false
+      settled = false
+      if (merged.stale || ask) {
         // Check what the merge produced before trusting it; the reply arrives as an export event.
-        verify = {merged, target}
+        // After a stale merge a difference means the merge went wrong, and the file is loaded whole.
+        // Otherwise the difference is what a draft that gave way held, and it becomes a draft again.
+        verify = {merged, target, reload: merged.stale}
         send({action: "export", format: "xml"})
         watchdog = setTimeout(fail, 15000)
         return
