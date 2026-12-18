@@ -21,6 +21,9 @@ ASSETS = Path(__file__).parent
 POLL_SECONDS = 0.075
 IDLE_MINUTES = 30
 SNAPSHOT_SECONDS = 20  # How long a tab may take to draw a picture; it first shows the latest file
+START_SECONDS = 15  # How long `start` waits for the relay it started to answer
+EMPTY_DIAGRAM = ('<mxfile><diagram id="main" name="Page-1"><mxGraphModel><root><mxCell id="0"/>'
+                 '<mxCell id="1" parent="0"/></root></mxGraphModel></diagram></mxfile>\n')
 
 
 def heartbeat_seconds():
@@ -347,7 +350,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Use 'relay.py inspect --help', 'relay.py apply --help' or 'relay.py replace --help' for file edits, "
+        epilog="'relay.py start FILE' starts the relay as a process of its own and returns with its URL. "
+               "Use 'relay.py inspect --help', 'relay.py apply --help' or 'relay.py replace --help' for file edits, "
                "'relay.py check FILE' for layout problems. "
                "'relay.py recent' lists recently used diagrams, 'relay.py running' the relays that run, "
                "'relay.py stop FILE' or 'relay.py stop --all' stops them.",
@@ -565,6 +569,69 @@ def snapshot(argv):
     return 0
 
 
+def start(argv):
+    """Start the relay for a file as a process of its own, print its URL as JSON and return.
+
+    The relay goes on after this command and stops by itself once no tab has been open for the
+    idle time. A file that is not there yet is created as an empty diagram. Options other than
+    --open go to the relay, such as --idle-timeout."""
+    import subprocess
+
+    parser = argparse.ArgumentParser(prog="relay.py start", description=start.__doc__)
+    parser.add_argument("diagram", type=Path)
+    parser.add_argument("--open", action="store_true", help="Open the draw.io editor in the default browser")
+    args, options = parser.parse_known_args(argv)
+    path = args.diagram.expanduser().resolve()
+
+    def done(result, code=0):
+        print(json.dumps(result, ensure_ascii=False))
+        return code
+
+    result = {}
+    if not path.exists():
+        try:
+            with path.open("x", encoding="utf-8") as file:
+                file.write(EMPTY_DIAGRAM)
+        except OSError as error:
+            return done({"error": "cannot_create", "message": f"Cannot create {path}: {error.strerror}"}, 2)
+        result["created"] = True
+    elif not path.is_file():
+        return done({"error": "not_a_file", "message": f"{path} is not a file"}, 2)
+    url = registry.live_url(path, registry.port(path), touch=True)
+    if url:
+        # Another session's relay already serves this file: share its tab instead of a second one.
+        registry.remember(path)
+        result.update(url=url, attached=True)
+    else:
+        folder = registry.home() / "logs"
+        folder.mkdir(parents=True, exist_ok=True)
+        log = folder / (hashlib.sha256(os.fsencode(str(path))).hexdigest()[:16] + ".log")
+        # A session of its own, so the relay outlives the shell that ran this command.
+        detached = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+                    if os.name == "nt" else {"start_new_session": True})
+        with log.open("wb") as output:
+            child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(path), *options],
+                                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, **detached)
+        deadline = time.monotonic() + START_SECONDS
+        while True:
+            url = registry.live_url(path, registry.port(path))
+            if url or child.poll() is not None or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        url = url or registry.live_url(path, registry.port(path))
+        if url is None:
+            if child.poll() is None:
+                child.terminate()
+            said = log.read_text(encoding="utf-8", errors="replace").strip()
+            if result.get("created"):
+                path.unlink(missing_ok=True)  # Leave nothing behind from a start that failed
+            return done({"error": "failed", "message": said[-600:] or "The relay did not start"}, 2)
+        result.update(url=url, pid=child.pid)
+    if args.open:
+        webbrowser.open(url)
+    return done(result)
+
+
 def stop(argv):
     """Stop the relay serving a file, such as one that is alive but fails to save, or every relay."""
     parser = argparse.ArgumentParser(prog="relay.py stop", description=stop.__doc__)
@@ -583,6 +650,8 @@ def stop(argv):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "start":
+        sys.exit(start(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "stop":
         sys.exit(stop(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "snapshot":
